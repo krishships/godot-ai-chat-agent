@@ -1,0 +1,1185 @@
+@tool
+extends RefCounted
+## Tool implementations for the AI chat agent. Every tool returns a String
+## (the tool result sent back to the model).
+
+const MAX_READ := 60000
+const MAX_LIST := 600
+const MAX_MATCHES := 200
+const MAX_TREE_LINES := 500
+
+var plugin: EditorPlugin = null
+var dock: Control = null
+var last_images: Array = []
+var error_log = null   # error_log.gd instance, set by the dock
+var hf3d = null        # hf3d.gd instance (image -> 3D via Hugging Face Space)
+var http: HTTPRequest = null   # shared HTTP client, set by the dock
+var openverse_base := "https://api.openverse.org"
+var blender_path := ""
+
+
+# ---------------------------------------------------------------------------
+# Schemas
+# ---------------------------------------------------------------------------
+
+func system_prompt() -> String:
+	var project_name := str(ProjectSettings.get_setting("application/config/name", "Godot project"))
+	var v := str(Engine.get_version_info().get("string", "4.x"))
+	return (
+		"You are an AI coding agent working inside the Godot editor for the project '" + project_name + "' (Godot " + v + ").\n"
+		+ "You can inspect and change the project through the tools below.\n"
+		+ "Rules:\n"
+		+ "- Inspect before you change: call get_scene_tree or read_file first.\n"
+		+ "- All paths are res:// paths, e.g. res://scripts/player.gd.\n"
+		+ "- Write GDScript for Godot 4.2 or later (no Godot 3 syntax).\n"
+		+ "- To change an existing script, read it, then call write_file with the full new file content.\n"
+		+ "- For scenes use get_scene_tree, create_node, set_node_property, delete_node, attach_script, save_scene.\n"
+		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
+		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
+		+ "- On a PC you can also run Blender headless: run_blender(script) executes your bpy Python in `blender --background --python` and returns its output. Export .glb files to res://models/ and then add them to a scene.\n"
+		+ "- Need art? search_images finds openly licensed pictures; download_image saves one into the project; generate_3d_model turns an image into a .glb.\n"
+		+ "- To turn an image in the project into a 3D model (e.g. a car photo at res://art/car.png), call generate_3d_model with that res:// path. It uses a free Hugging Face Space and saves a .glb under res://models/. Then place it in a scene (MeshInstance3D with that mesh).\n"
+		+ "- Only say the game ran if the run_scene result says it ran. If run_scene reports that the game could not be started, tell the user to press the editor's Play button instead of claiming success.\n"
+		+ "- Do not modify anything under res://addons/ai_chat/.\n"
+		+ "- When you are done, give a short summary of what changed and how it was checked."
+	)
+
+
+func tool_schemas() -> Array:
+	return [
+		{
+			"type": "function",
+			"function": {
+				"name": "get_project_info",
+				"description": "Get project.godot contents, main scene, and a summary of the project files.",
+				"parameters": {"type": "object", "properties": {}},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "list_files",
+				"description": "List files in the project (res://). Optional 'filter' substring to narrow the list, e.g. '.gd' or 'scenes/'.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"filter": {"type": "string", "description": "Optional substring every returned path must contain."},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "read_file",
+				"description": "Read a text file from the project. Returns its content, truncated if very long.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"path": {"type": "string", "description": "res:// path of the file, e.g. res://scripts/player.gd"},
+					},
+					"required": ["path"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "write_file",
+				"description": "Create or overwrite a text file in the project (e.g. a .gd script, .tscn, .tres, .json). Send the full file content. The previous content is kept so the user can undo the last request.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"path": {"type": "string", "description": "res:// path of the file."},
+						"content": {"type": "string", "description": "The complete new content of the file."},
+					},
+					"required": ["path", "content"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "search_files",
+				"description": "Search project text files for a substring (case-insensitive). Returns matching lines as path:line: text.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"query": {"type": "string", "description": "Text to look for."},
+						"path_prefix": {"type": "string", "description": "Optional res:// folder to limit the search to, e.g. res://scripts/"},
+					},
+					"required": ["query"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "get_scene_tree",
+				"description": "Return the node tree of the scene currently open in the editor (or of a scene file). Shows node paths, classes, scripts and instanced scenes.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"scene_path": {"type": "string", "description": "Optional res:// path of a scene to inspect instead of the open one."},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "open_scene",
+				"description": "Open a scene file in the editor and make it the edited scene.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"path": {"type": "string", "description": "res:// path of the .tscn file."},
+					},
+					"required": ["path"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "create_node",
+				"description": "Create a node in the currently edited scene, as a child of parent_path, with undo support.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"type": {"type": "string", "description": "Engine class name, e.g. Sprite2D, CharacterBody2D, Label."},
+						"name": {"type": "string", "description": "Node name. Defaults to the class name."},
+						"parent_path": {"type": "string", "description": "Node path of the parent relative to the scene root. Defaults to the root itself. Use '' or '.' for the root."},
+						"properties": {"type": "object", "description": "Optional initial property values, e.g. {\"position\": \"Vector2(100, 50)\", \"text\": \"Hello\"}."},
+					},
+					"required": ["type"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "set_node_property",
+				"description": "Set a property on a node in the currently edited scene, with undo support. Values for vector/color/etc. properties are given as strings like 'Vector2(10, 20)' or 'Color(1, 0, 0, 1)'.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"node_path": {"type": "string", "description": "Node path relative to the scene root, e.g. 'Player/Sprite2D'. Use '.' for the root."},
+						"property": {"type": "string", "description": "Property name, e.g. position, text, modulate."},
+						"value": {"description": "New value. Strings are parsed as Godot literals when the property is not a String."},
+					},
+					"required": ["node_path", "property", "value"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "delete_node",
+				"description": "Delete a node from the currently edited scene, with undo support.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"node_path": {"type": "string", "description": "Node path relative to the scene root."},
+					},
+					"required": ["node_path"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "attach_script",
+				"description": "Attach a script file to a node in the currently edited scene (creates the script if it does not exist yet).",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"node_path": {"type": "string", "description": "Node path relative to the scene root."},
+						"script_path": {"type": "string", "description": "res:// path of the .gd script."},
+						"content": {"type": "string", "description": "Optional: if the script file does not exist, create it with this content."},
+					},
+					"required": ["node_path", "script_path"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "save_scene",
+				"description": "Save the currently edited scene to disk.",
+				"parameters": {"type": "object", "properties": {}},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "get_editor_errors",
+				"description": "Return the latest errors the Godot editor logged: script parse errors (e.g. wrong type assigned), runtime errors and failed loads. Call this when a script has an error or something fails. Use clear=true to clear the list after reading it.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"limit": {"type": "integer", "description": "How many of the most recent errors to return (default 30)."},
+						"clear": {"type": "boolean", "description": "Clear the stored errors after reading them (default false)."},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "run_blender",
+				"description": "Run Blender headless (blender --background --python) with a Python script that uses bpy: build meshes, materials, export .glb files into res://models/ — then place them in a scene. Desktop only (Windows/macOS/Linux; not Android). The script receives '--project <project folder>' in sys.argv.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"script": {"type": "string", "description": "Python code to run inside Blender (import bpy ...)."},
+						"script_path": {"type": "string", "description": "Or a res:// path to a .py file in the project."},
+						"args": {"type": "array", "items": {"type": "string"}, "description": "Extra arguments passed to the script after --."},
+						"timeout_seconds": {"type": "number", "description": "How long to wait before killing Blender (default 120)."},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "search_images",
+				"description": "Search the web for openly licensed images (Openverse API, no key). Returns titles, image URLs, license and creator. Use it to find reference art for the game, then download_image and generate_3d_model.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"query": {"type": "string", "description": "What to search for, e.g. 'sports car side view'."},
+						"count": {"type": "integer", "description": "How many results (1-20, default 8)."},
+					},
+					"required": ["query"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "download_image",
+				"description": "Download an image from a URL into the project (res://art/...), ready to be used with generate_3d_model.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"url": {"type": "string", "description": "Image URL (from search_images)."},
+						"path": {"type": "string", "description": "res:// path to save to, e.g. res://art/car.png"},
+					},
+					"required": ["url", "path"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "generate_3d_model",
+				"description": "Create a 3D model (.glb) from an image file in the project, using a free Hugging Face Space (image-to-3D, Gradio API). Needs a free HF token in Settings. Saves the result under res://models/ and returns its path.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"image": {"type": "string", "description": "res:// path of the image, e.g. res://art/car.png"},
+						"space": {"type": "string", "description": "Optional Hugging Face Space id, e.g. 'tencent/Hunyuan3D-2' or 'microsoft/TRELLIS.2'. Defaults to the HF Space in Settings."},
+					},
+					"required": ["image"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "stop_scene",
+				"description": "Stop the scene that is running in the editor's Play window.",
+				"parameters": {"type": "object", "properties": {}},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "run_scene",
+				"description": "Playtest: run a scene in a separate Godot process for a number of frames and return console output, errors and the path of a screenshot.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"scene_path": {"type": "string", "description": "res:// path of the scene. Defaults to the scene open in the editor, else the main scene."},
+						"frames": {"type": "integer", "description": "How many frames to run before quitting (default 120, about 2 seconds)."},
+						"timeout_seconds": {"type": "number", "description": "Wall-clock limit for the run (default 20)."},
+						"screenshot": {"type": "boolean", "description": "Capture a screenshot of the last frame (default true; ignored when headless)."},
+						"headless": {"type": "boolean", "description": "Run without a window and without rendering (default false)."},
+						"press": {"type": "array", "items": {"type": "string"}, "description": "Optional inputs to simulate, each 'name@frame', e.g. ['ui_right@30', 'Space@60']."},
+					},
+				},
+			},
+		},
+	]
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher
+# ---------------------------------------------------------------------------
+
+func call_tool(tname: String, args: Dictionary) -> String:
+	last_images = []
+	match tname:
+		"get_project_info":
+			return _get_project_info()
+		"list_files":
+			return _list_files(args)
+		"read_file":
+			return _read_file(args)
+		"write_file":
+			return _write_file(args)
+		"search_files":
+			return _search_files(args)
+		"get_scene_tree":
+			return _get_scene_tree(args)
+		"open_scene":
+			return _open_scene(args)
+		"create_node":
+			return _create_node(args)
+		"set_node_property":
+			return _set_node_property(args)
+		"delete_node":
+			return _delete_node(args)
+		"attach_script":
+			return _attach_script(args)
+		"save_scene":
+			return _save_scene()
+		"get_editor_errors":
+			return _get_editor_errors(args)
+		"stop_scene":
+			return _stop_scene()
+		"generate_3d_model":
+			return await _generate_3d_model(args)
+		"search_images":
+			return await _search_images(args)
+		"run_blender":
+			return await _run_blender(args)
+		"download_image":
+			return await _download_image(args)
+		"run_scene":
+			return await _run_scene(args)
+		_:
+			return "Error: unknown tool '" + tname + "'."
+
+
+# ---------------------------------------------------------------------------
+# File tools
+# ---------------------------------------------------------------------------
+
+func _check_path(path: String) -> String:
+	if path == "":
+		return "Error: empty path."
+	if not path.begins_with("res://"):
+		return "Error: path must start with res:// (got '" + path + "')."
+	if path.contains(".."):
+		return "Error: path must not contain '..'."
+	if path.begins_with("res://.godot/") or path.begins_with("res://.git/"):
+		return "Error: cannot touch engine/cache folders."
+	if path.begins_with("res://addons/ai_chat/"):
+		return "Error: do not modify the ai_chat addon itself."
+	return ""
+
+
+func _get_project_info() -> String:
+	var out: Array = []
+	out.append("Project name: " + str(ProjectSettings.get_setting("application/config/name", "")))
+	out.append("Main scene: " + str(ProjectSettings.get_setting("application/run/main_scene", "(none)")))
+	out.append("Godot: " + str(Engine.get_version_info().get("string", "")))
+	out.append("Open scene: " + _current_scene_path())
+	out.append("")
+	out.append("--- project.godot ---")
+	var cfg := FileAccess.get_file_as_string("res://project.godot")
+	out.append(_clip(cfg, 6000))
+	out.append("")
+	out.append("--- files (first 200) ---")
+	var files: Array = []
+	_walk("res://", files, 200)
+	for f in files:
+		out.append(f)
+	return "\n".join(out)
+
+
+func _list_files(args: Dictionary) -> String:
+	var filter := str(args.get("filter", ""))
+	var files: Array = []
+	_walk("res://", files, 4000)
+	var out: Array = []
+	for f in files:
+		if filter == "" or f.findn(filter) >= 0:
+			out.append(f)
+		if out.size() >= MAX_LIST:
+			break
+	if out.is_empty():
+		return "No files match."
+	return "\n".join(out)
+
+
+func _walk(dir_path: String, out: Array, limit: int) -> void:
+	var d := DirAccess.open(dir_path)
+	if d == null:
+		return
+	d.list_dir_begin()
+	var name := d.get_next()
+	while name != "":
+		if out.size() >= limit:
+			break
+		if name.begins_with("."):
+			name = d.get_next()
+			continue
+		var full := dir_path.path_join(name)
+		if d.current_is_dir():
+			_walk(full, out, limit)
+		else:
+			out.append(full)
+		name = d.get_next()
+	d.list_dir_end()
+
+
+func _read_file(args: Dictionary) -> String:
+	var path := str(args.get("path", "")).strip_edges()
+	var err := _check_path(path)
+	if err != "":
+		return err
+	if not FileAccess.file_exists(path):
+		return "Error: file not found: " + path
+	var text := FileAccess.get_file_as_string(path)
+	if text.length() > MAX_READ:
+		return text.substr(0, MAX_READ) + "\n...[truncated at %d chars; total %d]" % [MAX_READ, text.length()]
+	return text
+
+
+func _write_file(args: Dictionary) -> String:
+	var path := str(args.get("path", "")).strip_edges()
+	var content := str(args.get("content", ""))
+	var err := _check_path(path)
+	if err != "":
+		return err
+	var dir := path.get_base_dir()
+	if not DirAccess.dir_exists_absolute(dir):
+		DirAccess.make_dir_recursive_absolute(dir)
+	var prev = null
+	if FileAccess.file_exists(path):
+		prev = FileAccess.get_file_as_string(path)
+	if dock != null:
+		dock.record_backup(path, prev)
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return "Error: could not write " + path + " (" + error_string(FileAccess.get_open_error()) + ")"
+	f.store_string(content)
+	f.close()
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null:
+		fs.update_file(path)
+	return "Wrote %s (%d chars)." % [path, content.length()]
+
+
+func _search_files(args: Dictionary) -> String:
+	var query := str(args.get("query", ""))
+	var prefix := str(args.get("path_prefix", "res://"))
+	if query == "":
+		return "Error: query is empty."
+	var files: Array = []
+	_walk(prefix, files, 4000)
+	var exts := [".gd", ".tscn", ".tres", ".gdshader", ".json", ".cfg", ".txt", ".md", ".csv", ".godot"]
+	var hits: Array = []
+	for f in files:
+		var ok := false
+		for e in exts:
+			if f.ends_with(e):
+				ok = true
+				break
+		if not ok:
+			continue
+		var text := FileAccess.get_file_as_string(f)
+		if text.findn(query) < 0:
+			continue
+		var lines := text.split("\n")
+		for i in lines.size():
+			if lines[i].findn(query) >= 0:
+				hits.append("%s:%d: %s" % [f, i + 1, lines[i].strip_edges()])
+				if hits.size() >= MAX_MATCHES:
+					break
+		if hits.size() >= MAX_MATCHES:
+			break
+	if hits.is_empty():
+		return "No matches for '" + query + "'."
+	return "\n".join(hits)
+
+
+# ---------------------------------------------------------------------------
+# Scene tools
+# ---------------------------------------------------------------------------
+
+func _current_scene_path() -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root != null and root.scene_file_path != "":
+		return root.scene_file_path
+	return ""
+
+
+func _get_scene_tree(args: Dictionary) -> String:
+	var scene_path := str(args.get("scene_path", "")).strip_edges()
+	if scene_path != "":
+		var ps := load(scene_path) as PackedScene
+		if ps == null:
+			return "Error: could not load scene '" + scene_path + "'."
+		var inst := ps.instantiate()
+		var lines: Array = []
+		_dump_tree(inst, inst, 0, lines)
+		inst.free()
+		return "\n".join(lines)
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "No scene is open in the editor."
+	var out: Array = ["Scene: " + str(root.scene_file_path)]
+	_dump_tree(root, root, 0, out)
+	return "\n".join(out)
+
+
+func _dump_tree(root: Node, node: Node, depth: int, lines: Array) -> void:
+	if lines.size() > MAX_TREE_LINES:
+		return
+	var path := "." if node == root else str(root.get_path_to(node))
+	var s := "  ".repeat(depth) + path + " [" + node.get_class() + "]"
+	var scr = node.get_script()
+	if scr != null and scr is Script and scr.resource_path != "":
+		s += " script=" + scr.resource_path
+	if node.scene_file_path != "":
+		s += " instance=" + node.scene_file_path
+	if node != root and node.owner != root:
+		s += " (not owned by root)"
+	lines.append(s)
+	for child in node.get_children():
+		_dump_tree(root, child, depth + 1, lines)
+
+
+func _open_scene(args: Dictionary) -> String:
+	var path := str(args.get("path", "")).strip_edges()
+	var err := _check_path(path)
+	if err != "":
+		return err
+	if not FileAccess.file_exists(path):
+		return "Error: scene file not found: " + path
+	EditorInterface.open_scene_from_path(path)
+	return "Opened " + path
+
+
+func _resolve_node(root: Node, node_path: String) -> Node:
+	var p := node_path.strip_edges()
+	if p == "" or p == "." or p == root.name:
+		return root
+	p = p.trim_prefix("/")
+	var parts := p.split("/")
+	var n: Node = root
+	for part in parts:
+		if part == "" or part == ".":
+			continue
+		if n == root and part == root.name:
+			continue
+		var nxt := n.get_node_or_null(NodePath(part))
+		if nxt == null:
+			return null
+		n = nxt
+	return n
+
+
+func _has_property(obj: Object, prop: String) -> bool:
+	if prop == "script" or prop == "name":
+		return true
+	for p in obj.get_property_list():
+		if str(p.get("name", "")) == prop:
+			return true
+	return false
+
+
+func _parse_value(value, current):
+	if value is String:
+		var s: String = value
+		if s == "":
+			return s
+		if typeof(current) == TYPE_STRING:
+			return s
+		var parsed = str_to_var(s)
+		if parsed != null:
+			return parsed
+		return s
+	return value
+
+
+func _apply_property(node: Node, prop: String, value) -> String:
+	if not _has_property(node, prop):
+		return "Error: node '" + str(node.name) + "' has no property '" + prop + "'."
+	if prop == "script":
+		var sp := str(value).strip_edges()
+		if sp == "":
+			node.set_script(null)
+			return "Removed script from " + str(node.name) + "."
+		var scr := load(sp) as Script
+		if scr == null:
+			return "Error: could not load script '" + sp + "'."
+		node.set_script(scr)
+		return "Set script of " + str(node.name) + " to " + sp + "."
+	var cur = node.get(prop)
+	var v = _parse_value(value, cur)
+	var ur := plugin.get_undo_redo()
+	ur.create_action("AI: set " + prop + " on " + str(node.name))
+	ur.add_do_property(node, prop, v)
+	ur.add_undo_property(node, prop, cur)
+	ur.commit_action()
+	return "Set %s.%s = %s" % [str(node.name), prop, str(v)]
+
+
+func _create_node(args: Dictionary) -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "Error: no scene is open in the editor. Open or create a scene first."
+	var type_name := str(args.get("type", "")).strip_edges()
+	if type_name == "" or not ClassDB.class_exists(type_name) or not ClassDB.can_instantiate(type_name):
+		return "Error: unknown or non-instantiable class '" + type_name + "'."
+	var node: Node = ClassDB.instantiate(type_name)
+	if node == null:
+		return "Error: could not instantiate '" + type_name + "'."
+	var node_name := str(args.get("name", "")).strip_edges()
+	if node_name == "":
+		node_name = type_name
+	node.name = node_name
+	var parent_path := str(args.get("parent_path", "."))
+	var parent := _resolve_node(root, parent_path)
+	if parent == null:
+		node.free()
+		return "Error: parent node not found: '" + parent_path + "'."
+	var ur := plugin.get_undo_redo()
+	ur.create_action("AI: add " + str(node.name))
+	ur.add_do_method(parent, "add_child", node, true)
+	ur.add_do_method(node, "set_owner", root)
+	ur.add_do_reference(node)
+	ur.add_undo_method(parent, "remove_child", node)
+	ur.commit_action()
+	var notes: Array = []
+	var props = args.get("properties", {})
+	if props is Dictionary:
+		for k in props.keys():
+			var msg := _apply_property(node, str(k), props[k])
+			if msg.begins_with("Error"):
+				notes.append(msg)
+	EditorInterface.mark_scene_as_unsaved()
+	var res := "Created node " + str(root.get_path_to(node)) + " (" + type_name + ")."
+	if notes.size() > 0:
+		res += "\n" + "\n".join(notes)
+	return res
+
+
+func _set_node_property(args: Dictionary) -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "Error: no scene is open in the editor."
+	var node_path := str(args.get("node_path", "."))
+	var node := _resolve_node(root, node_path)
+	if node == null:
+		return "Error: node not found: '" + node_path + "'."
+	var prop := str(args.get("property", "")).strip_edges()
+	if prop == "":
+		return "Error: property name is empty."
+	var res := _apply_property(node, prop, args.get("value", null))
+	if res.begins_with("Error"):
+		return res
+	EditorInterface.mark_scene_as_unsaved()
+	return res
+
+
+func _delete_node(args: Dictionary) -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "Error: no scene is open in the editor."
+	var node_path := str(args.get("node_path", ""))
+	var node := _resolve_node(root, node_path)
+	if node == null:
+		return "Error: node not found: '" + node_path + "'."
+	if node == root:
+		return "Error: refusing to delete the scene root."
+	var parent := node.get_parent()
+	var ur := plugin.get_undo_redo()
+	ur.create_action("AI: delete " + str(node.name))
+	ur.add_do_method(parent, "remove_child", node)
+	ur.add_do_reference(node)
+	ur.add_undo_method(parent, "add_child", node, true)
+	ur.add_undo_method(node, "set_owner", root)
+	ur.commit_action()
+	EditorInterface.mark_scene_as_unsaved()
+	return "Deleted node " + node_path + "."
+
+
+func _attach_script(args: Dictionary) -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "Error: no scene is open in the editor."
+	var node_path := str(args.get("node_path", "."))
+	var node := _resolve_node(root, node_path)
+	if node == null:
+		return "Error: node not found: '" + node_path + "'."
+	var script_path := str(args.get("script_path", "")).strip_edges()
+	var err := _check_path(script_path)
+	if err != "":
+		return err
+	if not script_path.ends_with(".gd"):
+		return "Error: script_path must end with .gd"
+	if not FileAccess.file_exists(script_path):
+		var content := str(args.get("content", ""))
+		if content.strip_edges() == "":
+			return "Error: script file does not exist and no content was given: " + script_path
+		var w := _write_file({"path": script_path, "content": content})
+		if w.begins_with("Error"):
+			return w
+	var scr := load(script_path) as Script
+	if scr == null:
+		return "Error: could not load script '" + script_path + "'."
+	var ur := plugin.get_undo_redo()
+	ur.create_action("AI: attach script to " + str(node.name))
+	ur.add_do_method(node, "set_script", scr)
+	ur.add_undo_method(node, "set_script", node.get_script())
+	ur.commit_action()
+	EditorInterface.mark_scene_as_unsaved()
+	return "Attached %s to %s." % [script_path, str(root.get_path_to(node))]
+
+
+func _save_scene() -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "Error: no scene is open in the editor."
+	if root.scene_file_path == "":
+		return "Error: the scene has never been saved. Use write_file on a .tscn path or save it in the editor."
+	var err := EditorInterface.save_scene()
+	if err != OK:
+		return "Error: save failed (" + error_string(err) + ")."
+	return "Saved " + root.scene_file_path
+
+
+# ---------------------------------------------------------------------------
+# Playtest
+# ---------------------------------------------------------------------------
+
+func _run_scene(args: Dictionary) -> String:
+	var scene_path := str(args.get("scene_path", "")).strip_edges()
+	if scene_path == "":
+		scene_path = _current_scene_path()
+	if scene_path == "":
+		scene_path = str(ProjectSettings.get_setting("application/run/main_scene", ""))
+	if scene_path == "":
+		return "Error: no scene to run. Pass scene_path (res://...)."
+	var frames := int(args.get("frames", 120))
+	frames = clampi(frames, 5, 3600)
+	var timeout_s := float(args.get("timeout_seconds", 20.0))
+	var headless := bool(args.get("headless", false))
+	var want_shot := bool(args.get("screenshot", true))
+	var presses: Array = []
+	if args.get("press", null) is Array:
+		presses = args["press"]
+	if OS.get_name() == "Android":
+		# Android cannot start a second Godot process: use the editor's own Play instead.
+		return await _run_scene_on_device(scene_path, frames, want_shot)
+	var out_dir := OS.get_user_data_dir().path_join("ai_chat_playtest")
+	DirAccess.make_dir_recursive_absolute(out_dir)
+	var log_path := out_dir.path_join("playtest.log")
+	var shot_path := out_dir.path_join("playtest.png")
+	if FileAccess.file_exists(log_path):
+		DirAccess.remove_absolute(log_path)
+	if FileAccess.file_exists(shot_path):
+		DirAccess.remove_absolute(shot_path)
+	var exe := OS.get_executable_path()
+	var child_args: Array = ["--path", ProjectSettings.globalize_path("res://")]
+	if headless:
+		child_args.append("--headless")
+	child_args.append_array(["--script", "res://addons/ai_chat/playtest_helper.gd", "--"])
+	child_args.append("--scene=" + scene_path)
+	child_args.append("--frames=" + str(frames))
+	if want_shot and not headless:
+		child_args.append("--shot=" + shot_path)
+	for p in presses:
+		child_args.append("--press=" + str(p))
+	var pid := _spawn_with_log(exe, child_args, log_path)
+	if pid <= 0:
+		return "Error: could not start Godot (pid=%d)." % pid
+	var t0 := Time.get_ticks_msec()
+	var timed_out := false
+	var cancelled := false
+	while OS.is_process_running(pid):
+		if dock != null and dock.agent != null and dock.agent.stop_requested:
+			OS.kill(pid)
+			cancelled = true
+			break
+		if float(Time.get_ticks_msec() - t0) / 1000.0 > timeout_s:
+			OS.kill(pid)
+			timed_out = true
+			break
+		if dock != null and dock.is_inside_tree():
+			await dock.get_tree().create_timer(0.15).timeout
+		else:
+			await Engine.get_main_loop().process_frame
+	if cancelled:
+		return "Cancelled by the user."
+	var elapsed := float(Time.get_ticks_msec() - t0) / 1000.0
+	var log_text := ""
+	if FileAccess.file_exists(log_path):
+		log_text = FileAccess.get_file_as_string(log_path)
+	if log_text.find("[ai_chat] playtest: running") < 0:
+		# The helper never started (no shell, or process creation blocked).
+		return await _run_scene_on_device(scene_path, frames, want_shot)
+	var errors: Array = []
+	var lines := log_text.split("\n")
+	for line in lines:
+		if line.contains("ERROR") or line.contains("SCRIPT ERROR"):
+			errors.append(line.strip_edges())
+	var out: Array = []
+	out.append("Ran scene %s for %d frames in %.1fs%s." % [scene_path, frames, elapsed, " (timed out)" if timed_out else ""])
+	if frames != int(args.get("frames", 120)):
+		out.append("(frames was clamped to %d)" % frames)
+	if timed_out:
+		out.append("The scene did not quit by itself in time; it was killed. Look for an infinite loop or a script that never finishes.")
+	out.append("")
+	if errors.size() > 0:
+		out.append("Errors (%d):" % errors.size())
+		for e in errors:
+			out.append("  " + e)
+	else:
+		out.append("No errors found in the output.")
+	out.append("")
+	out.append("--- console output ---")
+	out.append(_clip(log_text.strip_edges(), 12000))
+	if want_shot and not headless:
+		if FileAccess.file_exists(shot_path):
+			last_images = [shot_path]
+			out.append("")
+			out.append("Screenshot saved to: " + shot_path)
+		else:
+			out.append("")
+			out.append("No screenshot was produced (the scene may have crashed before the last frame).")
+	return "\n".join(out)
+
+
+func _run_blender(args: Dictionary) -> String:
+	if OS.get_name() == "Android":
+		return "Blender is not available on Android — there is no Blender build for phones. Run the addon on Windows, macOS or Linux to use Blender."
+	var script := str(args.get("script", ""))
+	var sp := str(args.get("script_path", "")).strip_edges()
+	if sp != "":
+		var perr := _check_path(sp)
+		if perr != "":
+			return perr
+		if not FileAccess.file_exists(sp):
+			return "Error: script not found: " + sp
+		script = FileAccess.get_file_as_string(sp)
+	if script.strip_edges() == "":
+		return "Error: pass Python code in 'script' or a res:// .py path in 'script_path'."
+	var exe := str(blender_path).strip_edges()
+	if exe == "":
+		exe = "blender"
+	var dir := OS.get_user_data_dir().path_join("ai_chat_blender")
+	DirAccess.make_dir_recursive_absolute(dir)
+	var tmp_script := dir.path_join("script.py")
+	var f := FileAccess.open(tmp_script, FileAccess.WRITE)
+	if f == null:
+		return "Error: could not write the temporary script."
+	f.store_string(script)
+	f.close()
+	var log_path := dir.path_join("blender.log")
+	if FileAccess.file_exists(log_path):
+		DirAccess.remove_absolute(log_path)
+	var child_args: Array = ["--background", "--python", tmp_script, "--", "--project", ProjectSettings.globalize_path("res://")]
+	if args.get("args", null) is Array:
+		for a in args["args"]:
+			child_args.append(str(a))
+	var timeout_s := float(args.get("timeout_seconds", 120.0))
+	var pid := _spawn_with_log(exe, child_args, log_path)
+	if pid <= 0:
+		return "Error: could not start Blender. Set the Blender path in Settings (Windows example: C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe)."
+	var t0 := Time.get_ticks_msec()
+	var timed_out := false
+	while OS.is_process_running(pid):
+		if dock != null and dock.agent != null and dock.agent.stop_requested:
+			OS.kill(pid)
+			return "Cancelled by the user."
+		if float(Time.get_ticks_msec() - t0) / 1000.0 > timeout_s:
+			OS.kill(pid)
+			timed_out = true
+			break
+		if dock != null and dock.is_inside_tree():
+			await dock.get_tree().create_timer(0.15).timeout
+		else:
+			await Engine.get_main_loop().process_frame
+	var log_text := ""
+	if FileAccess.file_exists(log_path):
+		log_text = FileAccess.get_file_as_string(log_path)
+	var low := log_text.to_lower()
+	if log_text.find("Blender") < 0 and (low.contains("not found") or low.contains("not recognized") or low.contains("no such file") or low.contains("command not found")):
+		return "Blender was not found at '" + exe + "'. Set the Blender path in Settings (Windows example: C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe). Output:\n" + _clip(log_text, 800)
+	var out: Array = []
+	out.append("Blender ran for %.1fs%s." % [float(Time.get_ticks_msec() - t0) / 1000.0, " (timed out, killed)" if timed_out else ""])
+	out.append("")
+	out.append("--- blender output (tail) ---")
+	out.append(_clip(log_text.strip_edges(), 6000))
+	return "\n".join(out)
+
+
+func _http_get(url: String, headers: Array) -> Dictionary:
+	if http == null:
+		return {"error": "no HTTP client"}
+	http.timeout = 60.0
+	var err := http.request(url, headers, HTTPClient.METHOD_GET)
+	if err != OK:
+		return {"error": "could not start request (" + error_string(err) + ")"}
+	var res: Array = await http.request_completed
+	var result_code: int = res[0]
+	var code: int = res[1]
+	var body: PackedByteArray = res[3]
+	if result_code != HTTPRequest.RESULT_SUCCESS:
+		return {"error": "network error (result %d)" % result_code}
+	if code < 200 or code >= 300:
+		return {"error": "HTTP %d: %s" % [code, body.get_string_from_utf8().substr(0, 200)]}
+	return {"bytes": body}
+
+
+func _search_images(args: Dictionary) -> String:
+	var q := str(args.get("query", "")).strip_edges()
+	if q == "":
+		return "Error: query is empty."
+	var count := clampi(int(args.get("count", 8)), 1, 20)
+	var url := openverse_base + "/v1/images/?q=" + q.uri_encode() + "&page_size=" + str(count)
+	var r := await _http_get(url, ["Accept: application/json"])
+	if r.has("error"):
+		return "Error: image search failed: " + str(r["error"])
+	var body_text: String = (r["bytes"] as PackedByteArray).get_string_from_utf8()
+	var parsed = JSON.parse_string(body_text)
+	if not (parsed is Dictionary) or not parsed.has("results"):
+		return "Error: unexpected search reply: " + body_text.substr(0, 200)
+	var results: Array = parsed["results"]
+	if results.is_empty():
+		return "No images found for '" + q + "'."
+	var out: Array = ["Found %d image(s) for '%s' (Openverse, openly licensed):" % [results.size(), q]]
+	var i := 0
+	for it in results:
+		i += 1
+		if not (it is Dictionary):
+			continue
+		out.append("%d. %s" % [i, str(it.get("title", "(no title)")).substr(0, 80)])
+		out.append("   url: " + str(it.get("url", "")))
+		out.append("   license: %s | creator: %s | %dx%d" % [str(it.get("license", "")), str(it.get("creator", "")), int(it.get("width", 0)), int(it.get("height", 0))])
+	out.append("")
+	out.append("Use download_image(url, res://art/<name>.png) to save one, then generate_3d_model(path).")
+	return "\n".join(out)
+
+
+func _download_image(args: Dictionary) -> String:
+	var url := str(args.get("url", "")).strip_edges()
+	var path := str(args.get("path", "")).strip_edges()
+	if url == "":
+		return "Error: url is empty."
+	if path == "":
+		return "Error: path is empty (use something like res://art/car.png)."
+	var perr := _check_path(path)
+	if perr != "":
+		return perr
+	var r := await _http_get(url, ["Accept: */*"])
+	if r.has("error"):
+		return "Error: image download failed: " + str(r["error"])
+	var bytes: PackedByteArray = r["bytes"]
+	if bytes.size() == 0:
+		return "Error: the download was empty."
+	if not DirAccess.dir_exists_absolute(path.get_base_dir()):
+		DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return "Error: could not write " + path + " (" + error_string(FileAccess.get_open_error()) + ")"
+	f.store_buffer(bytes)
+	f.close()
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null:
+		fs.update_file(path)
+	return "Saved %s (%d bytes). Next: generate_3d_model(%s)" % [path, bytes.size(), path]
+
+
+func _generate_3d_model(args: Dictionary) -> String:
+	if hf3d == null:
+		return "Error: image-to-3D is not available."
+	var image := str(args.get("image", "")).strip_edges()
+	var perr := _check_path(image)
+	if perr != "":
+		return perr
+	if not FileAccess.file_exists(image):
+		return "Error: image not found: " + image
+	var space_arg := str(args.get("space", "")).strip_edges()
+	if space_arg != "":
+		hf3d.space = space_arg
+	var r: Dictionary = await hf3d.generate(image)
+	return str(r.get("text", "Error: no result."))
+
+
+func _get_editor_errors(args: Dictionary) -> String:
+	if error_log == null:
+		return "Error capture is not available in this Godot version."
+	var arr: Array = error_log.entries
+	if arr.is_empty():
+		return "No errors recorded in the editor."
+	var limit := int(args.get("limit", 30))
+	if limit <= 0:
+		limit = 30
+	var start := maxi(0, arr.size() - limit)
+	var out: Array = []
+	for i in range(start, arr.size()):
+		out.append(str(arr[i]))
+	var text := "\n".join(out)
+	if bool(args.get("clear", false)):
+		arr.clear()
+	return text
+
+
+## Compiles every project script and returns the failures.
+func _compile_check() -> Dictionary:
+	var files: Array = []
+	_walk("res://", files, 4000)
+	var checked := 0
+	var failed: Array = []
+	var errs: Array = []
+	for f in files:
+		if not f.ends_with(".gd"):
+			continue
+		if f.begins_with("res://addons/ai_chat/") or f.begins_with("res://addons/godot_mcp_bridge/"):
+			continue
+		checked += 1
+		var before := 0
+		if error_log != null:
+			before = error_log.entries.size()
+		var scr = load(f)
+		var ok := scr != null
+		if ok and scr is GDScript:
+			ok = scr.reload() == OK
+		var new_errs: Array = []
+		if error_log != null:
+			var arr: Array = error_log.entries
+			for i in range(before, arr.size()):
+				new_errs.append(str(arr[i]))
+		var in_use := false
+		for e in new_errs:
+			if e.contains("Cannot reload script while instances exist"):
+				in_use = true
+		if in_use:
+			# A script that is already running in the editor (a @tool script) cannot
+			# be reloaded; that is not a compile error. Drop the noise entry.
+			if error_log != null:
+				error_log.entries.resize(before)
+			ok = true
+		if not ok:
+			failed.append(f)
+			for e in new_errs:
+				errs.append(e)
+	return {"checked": checked, "failed": failed, "errors": errs}
+
+
+## Used when a separate Godot process cannot be started (Android): compile-check
+## the scripts, then start the game through the editor's own Play (the same
+## thing the Play button does) and report whether it actually started.
+func _run_scene_on_device(scene_path: String, frames: int, want_shot: bool) -> String:
+	var tree := Engine.get_main_loop() as SceneTree
+	var out: Array = []
+	var cc := _compile_check()
+	if cc["failed"].size() > 0 or cc["errors"].size() > 0:
+		out.append("Could not start the game: the project scripts do not compile.")
+		if cc["errors"].size() > 0:
+			out.append("Errors (%d):" % cc["errors"].size())
+			for e in cc["errors"]:
+				out.append("  " + str(e))
+		if cc["failed"].size() > 0:
+			out.append("Scripts that failed to compile: " + ", ".join(cc["failed"]))
+		out.append("Fix these, then call run_scene again.")
+		return "\n".join(out)
+	if not EditorInterface.has_method("play_custom_scene") or not EditorInterface.has_method("is_playing_scene"):
+		out.append("Compiled %d script(s): no errors." % cc["checked"])
+		out.append("This Godot version cannot start the game from a plugin (needs Godot 4.3+). Press the Play button yourself.")
+		return "\n".join(out)
+	var err_start := 0
+	if error_log != null:
+		err_start = error_log.entries.size()
+	EditorInterface.play_custom_scene(scene_path)
+	var t0 := Time.get_ticks_msec()
+	var started := false
+	while Time.get_ticks_msec() - t0 < 8000:
+		if tree != null:
+			await tree.process_frame
+		if EditorInterface.is_playing_scene():
+			started = true
+			break
+	if not started:
+		out.append("Compiled %d script(s): no errors." % cc["checked"])
+		out.append("The editor did not start the game when asked to play %s (it did not open). Press the Play button yourself, then tell me what you see." % scene_path)
+		return "\n".join(out)
+	var run_secs := maxf(2.0, float(frames) / 60.0)
+	var ts := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - ts < int(run_secs * 1000.0):
+		if tree != null:
+			await tree.process_frame
+	var new_errors: Array = []
+	if error_log != null:
+		var arr: Array = error_log.entries
+		for i in range(err_start, arr.size()):
+			new_errors.append(str(arr[i]))
+	out.append("Started %s in the editor's Play window (the same as pressing Play). It is running now, for about %.1fs so far." % [scene_path, run_secs])
+	out.append("")
+	if new_errors.size() > 0:
+		out.append("Errors logged while it ran (%d):" % new_errors.size())
+		for e in new_errors:
+			out.append("  " + e)
+	else:
+		out.append("No errors were logged while it ran.")
+	out.append("")
+	out.append("Press the editor's Stop button, or call stop_scene, to stop the game.")
+	return "\n".join(out)
+
+
+func _stop_scene() -> String:
+	if not EditorInterface.has_method("stop_playing_scene"):
+		return "This Godot version cannot stop the game from a plugin."
+	if not EditorInterface.is_playing_scene():
+		return "No scene is running."
+	EditorInterface.stop_playing_scene()
+	return "Stopped the running scene."
+
+
+## Starts the Godot child process through a small shell script so its stdout
+## and stderr are captured into log_path (Godot 4.2 has no --log-file flag).
+func _spawn_with_log(exe: String, args: Array, log_path: String) -> int:
+	var out_dir := log_path.get_base_dir()
+	if OS.get_name() == "Windows":
+		var bat := out_dir.path_join("run_playtest.bat")
+		var f := FileAccess.open(bat, FileAccess.WRITE)
+		if f == null:
+			return -1
+		var parts: Array = []
+		for a in args:
+			parts.append(_win_quote(str(a)))
+		f.store_string("@echo off\r\n" + _win_quote(exe) + " " + " ".join(parts) + " > " + _win_quote(log_path) + " 2>&1\r\n")
+		f.close()
+		return OS.create_process("cmd.exe", ["/c", bat])
+	var sh := out_dir.path_join("run_playtest.sh")
+	var f2 := FileAccess.open(sh, FileAccess.WRITE)
+	if f2 == null:
+		return -1
+	var parts2: Array = []
+	for a in args:
+		parts2.append(_sh_quote(str(a)))
+	f2.store_string("#!/bin/sh\nexec " + _sh_quote(exe) + " " + " ".join(parts2) + " > " + _sh_quote(log_path) + " 2>&1\n")
+	f2.close()
+	return OS.create_process("/bin/sh", [sh])
+
+
+func _sh_quote(s: String) -> String:
+	return "'" + s.replace("'", "'\\''") + "'"
+
+
+func _win_quote(s: String) -> String:
+	return "\"" + s.replace("\"", "\\\"") + "\""
+
+
+func _clip(s: String, n: int) -> String:
+	if s.length() <= n:
+		return s
+	return s.substr(0, n) + " ...[truncated]"
