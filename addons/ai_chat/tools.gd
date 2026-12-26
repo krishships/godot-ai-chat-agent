@@ -63,6 +63,7 @@ func system_prompt() -> String:
 		+ "You can inspect and change the project through the tools below.\n"
 		+ "Rules:\n"
 		+ "- Inspect before you change: call get_scene_tree or read_file first.\n"
+		+ "- Asked to make a 2D game? Call example_game() first: it installs a complete, working platformer (Knight Run — textured ground and platforms, knight, coins, hearts, sky, hills, touch buttons) into the project in one call. It runs as-is; then change what was asked (read game.gd, tune SPEED / JUMP_V / GRAVITY, add or move platform() and add_coin() lines) instead of writing a game from nothing.\n"
 		+ "- Building or fixing a 2D game? Call platformer_recipe() first: it is the tested recipe (settings, textures, nodes with shapes and positions, a working player.gd, HUD, touch controls, pitfalls). Follow it instead of inventing a layout.\n"
 		+ "- Work in this order, every time: (1) the scene — root node, the nodes, sprites/textures, collision shapes with a shape, then get_warnings to confirm no yellow warnings; (2) only then the script and attach_script; (3) run_scene and read the errors.\n"
 		+ "- Error first: the moment any tool returns an Error / a parse error / a warning, fix that before doing anything else. Do not move on and build more on top of a broken thing.\n"
@@ -97,6 +98,14 @@ func system_prompt() -> String:
 
 func tool_schemas() -> Array:
 	return [
+		{
+			"type": "function",
+			"function": {
+				"name": "example_game",
+				"description": "Install a complete, working 2D platformer (Knight Run) into the project in one call: copies the textures into res://art/, writes res://game.gd and res://main.tscn, and sets the project settings (main scene, 960x540, canvas_items stretch, gl_compatibility). Use this when asked to make a 2D game: install it, then change it — rename, recolour, retune the player script — instead of building a game from nothing. It always runs as-is.",
+				"parameters": {"type": "object", "properties": {}},
+			},
+		},
 		{
 			"type": "function",
 			"function": {
@@ -505,6 +514,8 @@ func _dispatch(tname: String, args: Dictionary) -> String:
 			return _add_touch_controls()
 		"platformer_recipe":
 			return _platformer_recipe()
+		"example_game":
+			return _example_game()
 		"get_project_info":
 			return _get_project_info()
 		"list_files":
@@ -721,6 +732,49 @@ func _write_file(args: Dictionary) -> String:
 		broken[path] = problem
 		done += "\nError: " + problem + "\nFix this before doing anything else."
 	return done
+
+
+func _example_game() -> String:
+	var tdir := "res://addons/ai_chat/templates/"
+	var game_src := FileAccess.get_file_as_string(tdir + "platformer.gd")
+	var scene_src := FileAccess.get_file_as_string(tdir + "platformer.tscn")
+	if game_src == "" or scene_src == "":
+		return "Error: the example game template is missing from the addon."
+	if not DirAccess.dir_exists_absolute("res://art"):
+		DirAccess.make_dir_recursive_absolute("res://art")
+	var copied := 0
+	for n in ["grass", "dirt", "stone", "brick", "wood", "knight", "spike", "coin", "heart", "cloud", "tree", "water", "slime"]:
+		var src: String = "res://addons/ai_chat/textures/" + str(n) + ".png"
+		if not FileAccess.file_exists(src):
+			continue
+		var bytes := FileAccess.get_file_as_bytes(src)
+		var f := FileAccess.open("res://art/" + n + ".png", FileAccess.WRITE)
+		if f == null:
+			continue
+		f.store_buffer(bytes)
+		f.close()
+		var fs2 := EditorInterface.get_resource_filesystem()
+		if fs2 != null:
+			fs2.update_file("res://art/" + str(n) + ".png")
+		_force_import("res://art/" + str(n) + ".png")
+		copied += 1
+	for pair in [["res://game.gd", game_src], ["res://main.tscn", scene_src]]:
+		var w := FileAccess.open(pair[0], FileAccess.WRITE)
+		if w == null:
+			return "Error: could not write " + pair[0]
+		w.store_string(pair[1])
+		w.close()
+		var fs := EditorInterface.get_resource_filesystem()
+		if fs != null:
+			fs.update_file(pair[0])
+	ProjectSettings.set_setting("application/run/main_scene", "res://main.tscn")
+	ProjectSettings.set_setting("display/window/size/viewport_width", 960)
+	ProjectSettings.set_setting("display/window/size/viewport_height", 540)
+	ProjectSettings.set_setting("display/window/stretch/mode", "canvas_items")
+	ProjectSettings.set_setting("rendering/renderer/rendering_method", "gl_compatibility")
+	ProjectSettings.save()
+	EditorInterface.open_scene_from_path("res://main.tscn")
+	return "Installed Knight Run: %d textures in res://art/, res://game.gd (player, coins, hearts, touch buttons, sky, hills) and res://main.tscn. The project settings point at res://main.tscn (960x540). Call run_scene to play it. To change it, read game.gd: SPEED, JUMP_V, GRAVITY, the platform() calls and add_coin() calls are all at the top." % copied
 
 
 func _platformer_recipe() -> String:
