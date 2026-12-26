@@ -38,6 +38,7 @@ func system_prompt() -> String:
 		+ "- For scenes use get_scene_tree, create_node, set_node_property, delete_node, attach_script, save_scene.\n"
 		+ "- You can change anything in the project. set_project_setting(name, value) reads or writes project.godot (main scene, window size, gravity, autoloads, renderer). run_editor_script(code) runs GDScript inside the editor with EditorInterface / ProjectSettings / EditorFileSystem / EditorExport — use it for anything no other tool covers (resource properties, reimport, export presets). Only two things are off limits: res://addons/ai_chat/ and the .godot/ cache.\n"
 		+ "- Phone touch controls: put them in a CanvasLayer. Use Button nodes (text: left, right, jump) with focus_mode = FOCUS_NONE and connect button_down / button_up to set flags on the player (player.touch_left = true / false); read those flags next to Input.is_action_pressed in _physics_process. Make them at least 80x80 px, anchored to the bottom corners (left/right at the bottom-left, jump at the bottom-right). Buttons in a CanvasLayer get every finger at once, so hold-left + jump works. Other ways: TouchScreenButton, or _unhandled_input with InputEventScreenTouch (event.position.x < 300 = left, > 660 = right, y > 420 = jump). Keep keyboard input working too.\n"
+		+ "- Textures: a resource property also takes a path — set_node_property(\"Player/Sprite2D\", \"texture\", \"res://art/player.png\"). To make art from code: draw with _draw() + draw_rect / draw_circle, or build a NoiseTexture2D with a FastNoiseLite, a GradientTexture2D, or an Image + ImageTexture (Image.create(w, h, false, Image.FORMAT_RGBA8), set_pixel, ImageTexture.create_from_image). For a real picture: search_images then download_image into res://art/.\n"
 		+ "- A CollisionShape2D with no shape is a yellow warning and no collision. Give it a shape: set_node_property(node, \"shape\", \"RectangleShape2D:22x36\") (also CircleShape2D:16, CapsuleShape2D:11x36, BoxShape3D:1x1x1, SphereShape3D:0.5). Every StaticBody2D / CharacterBody2D / Area2D also needs a CollisionShape2D child with a shape.\n"
 		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
 		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
@@ -767,9 +768,15 @@ func _apply_property(node: Node, prop: String, value) -> String:
 	var cur = node.get(prop)
 	var v = _parse_value(value, cur)
 	if typeof(cur) == TYPE_OBJECT and value is String:
-		var made := _make_resource(str(value))
-		if made != null:
-			v = made
+		var spec := str(value).strip_edges()
+		if spec.begins_with("res://"):
+			var res = load(spec)
+			if res != null:
+				v = res
+		else:
+			var made := _make_resource(spec)
+			if made != null:
+				v = made
 	var ur := plugin.get_undo_redo()
 	ur.create_action("AI: set " + prop + " on " + str(node.name))
 	ur.add_do_property(node, prop, v)
