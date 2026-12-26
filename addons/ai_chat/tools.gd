@@ -36,6 +36,7 @@ func system_prompt() -> String:
 		+ "- Write GDScript for Godot 4.2 or later (no Godot 3 syntax).\n"
 		+ "- To change an existing script, read it, then call write_file with the full new file content.\n"
 		+ "- For scenes use get_scene_tree, create_node, set_node_property, delete_node, attach_script, save_scene.\n"
+		+ "- You can change anything in the project. set_project_setting(name, value) reads or writes project.godot (main scene, window size, gravity, autoloads, renderer). run_editor_script(code) runs GDScript inside the editor with EditorInterface / ProjectSettings / EditorFileSystem / EditorExport — use it for anything no other tool covers (resource properties, reimport, export presets). Only two things are off limits: res://addons/ai_chat/ and the .godot/ cache.\n"
 		+ "- A CollisionShape2D with no shape is a yellow warning and no collision. Give it a shape: set_node_property(node, \"shape\", \"RectangleShape2D:22x36\") (also CircleShape2D:16, CapsuleShape2D:11x36, BoxShape3D:1x1x1, SphereShape3D:0.5). Every StaticBody2D / CharacterBody2D / Area2D also needs a CollisionShape2D child with a shape.\n"
 		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
 		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
@@ -243,6 +244,35 @@ func tool_schemas() -> Array:
 		{
 			"type": "function",
 			"function": {
+				"name": "run_editor_script",
+				"description": "Run a GDScript snippet inside the editor. The snippet is the body of a function with full access to EditorInterface, ProjectSettings, EditorFileSystem, EditorExport, ClassDB, ResourceLoader — anything the editor itself can do: change project settings, set resource properties the other tools cannot, reimport files, edit export presets, add autoloads, change the main scene, open/save scenes. Return a value with return ... to see it. Use this whenever no other tool can do the job.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"code": {"type": "string", "description": "GDScript lines, already indented as the body of a function. e.g. ProjectSettings.set_setting(\"application/run/main_scene\", \"res://main.tscn\") and then return ProjectSettings.save()."},
+					},
+					"required": ["code"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "set_project_setting",
+				"description": "Read or write a project setting (project.godot), e.g. application/run/main_scene, application/config/name, display/window/size/viewport_width, physics/2d/default_gravity, rendering/renderer/rendering_method, autoload entries. With only a name it returns the current value; with a value it sets and saves it.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"name": {"type": "string", "description": "Setting path, e.g. application/run/main_scene"},
+						"value": {"type": "string", "description": "New value as a Godot literal, e.g. res://main.tscn, 960, true, Vector2(10, 20). Leave out to read."},
+					},
+					"required": ["name"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
 				"name": "get_editor_errors",
 				"description": "Return the latest errors the Godot editor logged (script parse errors, runtime errors, failed loads) AND the errors the running game sent to the editor Debugger panel. Call this when a script has an error or something fails. Use clear=true to clear the list after reading it.",
 				"parameters": {
@@ -377,6 +407,10 @@ func call_tool(tname: String, args: Dictionary) -> String:
 			return _attach_script(args)
 		"save_scene":
 			return _save_scene()
+		"run_editor_script":
+			return _run_editor_script(args)
+		"set_project_setting":
+			return _set_project_setting(args)
 		"godot_api":
 			return _godot_api(args)
 		"get_editor_errors":
@@ -1125,6 +1159,44 @@ func _generate_3d_model(args: Dictionary) -> String:
 		hf3d.space = space_arg
 	var r: Dictionary = await hf3d.generate(image)
 	return str(r.get("text", "Error: no result."))
+
+
+func _run_editor_script(args: Dictionary) -> String:
+	var code := str(args.get("code", ""))
+	if code.strip_edges() == "":
+		return "Error: empty code."
+	var src := "extends RefCounted\nfunc run():\n"
+	for line in code.split("\n"):
+		src += "\t" + line + "\n"
+	var gd := GDScript.new()
+	gd.source_code = src
+	if gd.reload() != OK:
+		return "Error: the script did not compile. Check the syntax (indent every line inside an if/for)."
+	var obj = gd.new()
+	if obj == null:
+		return "Error: could not create the script object."
+	var r = obj.call("run")
+	if r == null:
+		return "OK (no return value)."
+	return "OK: " + str(r)
+
+
+func _set_project_setting(args: Dictionary) -> String:
+	var name := str(args.get("name", "")).strip_edges()
+	if name == "":
+		return "Error: give a setting name, e.g. application/run/main_scene."
+	var has_value := args.has("value")
+	if not has_value:
+		var cur = ProjectSettings.get_setting(name)
+		if cur == null and not ProjectSettings.has_setting(name):
+			return "No setting named '" + name + "'. Check the name (e.g. application/run/main_scene)."
+		return name + " = " + str(cur)
+	var value = _parse_value(str(args.get("value", "")), ProjectSettings.get_setting(name))
+	ProjectSettings.set_setting(name, value)
+	var err := ProjectSettings.save()
+	if err != OK:
+		return "Error: set '" + name + "' but saving project.godot failed (" + error_string(err) + ")."
+	return "Set " + name + " = " + str(value) + " and saved project.godot."
 
 
 func _godot_api(args: Dictionary) -> String:
