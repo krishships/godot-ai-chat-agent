@@ -179,6 +179,8 @@ func _on_new_key() -> void:
 
 
 func _on_start() -> void:
+	if _key_edit.text.strip_edges() == "":
+		_key_edit.text = _new_key()
 	_apply_config()
 	_save_config()
 	if not server.start():
@@ -186,6 +188,15 @@ func _on_start() -> void:
 		return
 	set_process(true)
 	_refresh_status()
+	# One press = everything you need on the clipboard: the URL, the shared
+	# key and the Indus Cowork link, one per line.
+	var url := _url_label.text
+	var key := _key_edit.text.strip_edges()
+	DisplayServer.clipboard_set(url + "\n" + key + "\n" + INDUS_URL)
+	_on_log("Started. Copied to the clipboard (3 lines):")
+	_on_log("  URL: " + url)
+	_on_log("  Key: " + key)
+	_on_log("  Indus Cowork: " + INDUS_URL)
 
 
 func _on_stop() -> void:
