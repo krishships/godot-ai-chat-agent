@@ -63,6 +63,7 @@ func system_prompt() -> String:
 		+ "You can inspect and change the project through the tools below.\n"
 		+ "Rules:\n"
 		+ "- Inspect before you change: call get_scene_tree or read_file first.\n"
+		+ "- Building or fixing a 2D game? Call platformer_recipe() first: it is the tested recipe (settings, textures, nodes with shapes and positions, a working player.gd, HUD, touch controls, pitfalls). Follow it instead of inventing a layout.\n"
 		+ "- Work in this order, every time: (1) the scene — root node, the nodes, sprites/textures, collision shapes with a shape, then get_warnings to confirm no yellow warnings; (2) only then the script and attach_script; (3) run_scene and read the errors.\n"
 		+ "- Error first: the moment any tool returns an Error / a parse error / a warning, fix that before doing anything else. Do not move on and build more on top of a broken thing.\n"
 		+ "- Never call the same tool twice with the same arguments and expect a different answer. If a call failed, read its error text, change something (the path, the name, the approach), or call godot_api to check the exact name — do not repeat it.\n"
@@ -96,6 +97,14 @@ func system_prompt() -> String:
 
 func tool_schemas() -> Array:
 	return [
+		{
+			"type": "function",
+			"function": {
+				"name": "platformer_recipe",
+				"description": "A tested, step-by-step recipe for a small 2D platformer in Godot 4.8 (960x540, phone touch controls): project settings, which textures to copy, the nodes to create with their shapes and positions, a working player.gd to copy, HUD, and the pitfalls that break real runs. Call this first when asked to build or fix a 2D game.",
+				"parameters": {"type": "object", "properties": {}},
+			},
+		},
 		{
 			"type": "function",
 			"function": {
@@ -494,6 +503,8 @@ func _dispatch(tname: String, args: Dictionary) -> String:
 	match tname:
 		"add_touch_controls":
 			return _add_touch_controls()
+		"platformer_recipe":
+			return _platformer_recipe()
 		"get_project_info":
 			return _get_project_info()
 		"list_files":
@@ -710,6 +721,66 @@ func _write_file(args: Dictionary) -> String:
 		broken[path] = problem
 		done += "\nError: " + problem + "\nFix this before doing anything else."
 	return done
+
+
+func _platformer_recipe() -> String:
+	return "\n".join([
+		"TESTED 2D PLATFORMER RECIPE (Godot 4.8, 960x540, phone). Do these in order; check get_warnings and run_scene at the end.",
+		"",
+		"1. PROJECT SETTINGS",
+		"   set_project_setting(\"display/window/size/viewport_width\", \"960\")",
+		"   set_project_setting(\"display/window/size/viewport_height\", \"540\")",
+		"   set_project_setting(\"display/window/stretch/mode\", \"canvas_items\")",
+		"   set_project_setting(\"rendering/renderer/rendering_method\", \"gl_compatibility\")",
+		"   set_project_setting(\"application/run/main_scene\", \"res://main.tscn\")",
+		"",
+		"2. ART — copy the built-in 32x32 textures you need (builtin_texture() lists them):",
+		"   builtin_texture(\"grass\", \"res://art/grass.png\")   then dirt, stone, brick, wood, knight, spike, coin, heart, cloud, tree",
+		"   Each copy returns the res:// path; set_node_property(node, \"texture\", path) loads it.",
+		"",
+		"3. SCENE — main.tscn, root Node2D named Main. (create_node / set_node_property, or write the .tscn)",
+		"   Ground: StaticBody2D \"Ground\" at (480, 505), CollisionShape2D shape RectangleShape2D:960x70.",
+		"     Sprite2D children: 30 grass at y=470 (x = 16 + i*32), 30 dirt at y=502. Sprite2D is the picture; the body only does physics.",
+		"   Platforms: StaticBody2D \"Platform1\" at (240,350) shape RectangleShape2D:96x32, with 3 Sprite2D stone (x = 256, 288, 320 at y=366).",
+		"     More: Platform2 at (470,250) brick 96x32; Platform3 at (720,330) stone 160x32; Platform4 at (120,250) wood 64x32.",
+		"   Spikes: Area2D \"Spikes\" at (432,458) with CollisionShape2D RectangleShape2D:64x24 and 2 Sprite2D spike at (400,454) and (432,454).",
+		"   Coins: Sprite2D coin (texture coin.png) at (270,310), (305,310), (500,210), (535,210), (760,290), (800,290), (840,290), (150,210).",
+		"   Player: CharacterBody2D \"Player\" at (70,400) -> CollisionShape2D RectangleShape2D:26x34, Sprite2D texture knight.png scale 1.5, Camera2D.",
+		"   HUD: CanvasLayer \"HUD\" -> 3 TextureRect heart (heart.png, 32x32) at (18,16) (58,16) (98,16), a Label \"Coins\" at (52,52).",
+		"   Touch: call add_touch_controls() — it adds CanvasLayer TouchControls whose buttons press ui_left, ui_right, ui_accept. Do not build your own.",
+		"",
+		"4. res://player.gd — attach_script to Player, copy this exactly (tabs!):",
+		"   extends CharacterBody2D",
+		"   const GRAVITY := 1500.0",
+		"   const SPEED := 220.0",
+		"   const JUMP_V := -580.0",
+		"   var jumps_left := 2",
+		"   func _physics_process(delta: float) -> void:",
+		"       if is_on_floor():",
+		"           jumps_left = 2",
+		"       var dir := Input.get_axis(\"ui_left\", \"ui_right\")",
+		"       velocity.x = dir * SPEED",
+		"       if Input.is_action_just_pressed(\"ui_accept\") and jumps_left > 0:",
+		"           velocity.y = JUMP_V",
+		"           jumps_left -= 1",
+		"       velocity.y += GRAVITY * delta",
+		"       move_and_slide()",
+		"       if global_position.y > 700.0:",
+		"           global_position = Vector2(70, 400)",
+		"           velocity = Vector2.ZERO",
+		"",
+		"5. VERIFY — save_scene, get_warnings (no yellow warnings), run_scene, read the errors, fix, run again.",
+		"",
+		"PITFALLS SEEN IN REAL RUNS:",
+		"- StaticBody2D / Area2D / CollisionShape2D have NO texture property. The picture is a Sprite2D child.",
+		"- A CollisionShape2D without a shape is a yellow warning and no collision: set_node_property(node, \"shape\", \"RectangleShape2D:26x34\").",
+		"- Never declare var velocity in a CharacterBody2D — it already has one.",
+		"- Use get_parent(), not CharacterBody2D.get_parent().",
+		"- Tabs for indentation; never mix spaces and tabs.",
+		"- Use load(), not preload(), for files that may not exist yet.",
+		"- Put scripts and scenes in the project root (res://player.gd), not in a new res://scripts/ folder.",
+		"- A texture only loads after the editor imports it — builtin_texture and write_file already reimport images.",
+	])
 
 
 func _add_touch_controls() -> String:
