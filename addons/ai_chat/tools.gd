@@ -215,7 +215,7 @@ func tool_schemas() -> Array:
 			"type": "function",
 			"function": {
 				"name": "get_editor_errors",
-				"description": "Return the latest errors the Godot editor logged: script parse errors (e.g. wrong type assigned), runtime errors and failed loads. Call this when a script has an error or something fails. Use clear=true to clear the list after reading it.",
+				"description": "Return the latest errors the Godot editor logged (script parse errors, runtime errors, failed loads) AND the errors the running game sent to the editor Debugger panel. Call this when a script has an error or something fails. Use clear=true to clear the list after reading it.",
 				"parameters": {
 					"type": "object",
 					"properties": {
@@ -396,9 +396,9 @@ func _get_project_info() -> String:
 	var cfg := FileAccess.get_file_as_string("res://project.godot")
 	out.append(_clip(cfg, 6000))
 	out.append("")
-	out.append("--- files (first 200) ---")
+	out.append("--- files ---")
 	var files: Array = []
-	_walk("res://", files, 200)
+	_walk("res://", files, 4000)
 	for f in files:
 		out.append(f)
 	return "\n".join(out)
