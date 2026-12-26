@@ -102,7 +102,7 @@ func tool_schemas() -> Array:
 			"type": "function",
 			"function": {
 				"name": "example_game",
-				"description": "Install a complete, working 2D platformer (Knight Run) into the project in one call: copies the textures into res://art/, writes res://game.gd and res://main.tscn, and sets the project settings (main scene, 960x540, canvas_items stretch, gl_compatibility). Use this when asked to make a 2D game: install it, then change it — rename, recolour, retune the player script — instead of building a game from nothing. It always runs as-is.",
+				"description": "Install a complete, working 2D platformer (Knight Run) into the project in one call: copies the textures into res://art/, writes res://game.gd and res://main.tscn, and sets the project settings (main scene, 960x540, canvas_items stretch, gl_compatibility). The game has proper platformer feel (acceleration, friction, coyote time, jump buffer, variable jump height, double jump, squash and stretch), patrolling slimes you can stomp, coins, hearts, spikes, a win label, screen shake and on-screen touch buttons. Use this when asked to make a 2D game: install it, then change it — rename, recolour, retune — instead of building a game from nothing. It always runs as-is.",
 				"parameters": {"type": "object", "properties": {}},
 			},
 		},
@@ -774,7 +774,7 @@ func _example_game() -> String:
 	ProjectSettings.set_setting("rendering/renderer/rendering_method", "gl_compatibility")
 	ProjectSettings.save()
 	EditorInterface.open_scene_from_path("res://main.tscn")
-	return "Installed Knight Run: %d textures in res://art/, res://game.gd (player, coins, hearts, touch buttons, sky, hills) and res://main.tscn. The project settings point at res://main.tscn (960x540). Call run_scene to play it. To change it, read game.gd: SPEED, JUMP_V, GRAVITY, the platform() calls and add_coin() calls are all at the top." % copied
+	return "Installed Knight Run: %d textures in res://art/, res://game.gd (movement, double jump, slimes, coins, hearts, touch buttons, sky, hills) and res://main.tscn. The project settings point at res://main.tscn (960x540). Call run_scene to play it. To change it, read game.gd: SPEED, JUMP_V, GRAVITY, ACCEL, COYOTE, BUFFER are at the top; platform(), add_coin() and add_slime() are the level." % copied
 
 
 func _platformer_recipe() -> String:
