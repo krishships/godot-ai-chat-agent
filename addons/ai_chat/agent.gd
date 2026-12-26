@@ -33,7 +33,10 @@ func _init() -> void:
 func load_settings() -> void:
 	var cf := ConfigFile.new()
 	if cf.load(SETTINGS_PATH) != OK:
-		return
+		# No settings saved on this machine yet: use the project's default
+		# settings file (res://ai_chat_agent.cfg) if it has one.
+		if cf.load("res://ai_chat_agent.cfg") != OK:
+			return
 	api_base_url = str(cf.get_value("api", "base_url", api_base_url))
 	api_key = str(cf.get_value("api", "key", api_key))
 	model = str(cf.get_value("api", "model", model))
