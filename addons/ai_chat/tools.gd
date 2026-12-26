@@ -80,6 +80,7 @@ func system_prompt() -> String:
 		+ "- A built-in texture pack ships with the addon: builtin_texture() lists it (grass, dirt, stone, water, brick, wood, knight, slime, coin, heart, spike, tree, cloud — 32x32 pixel art); builtin_texture(\"grass\", \"res://art/grass.png\") copies one into the project and returns its path. Use it for tiles, sprites, scattering, breaking (TileMap, Sprite2D, Polygon2D) instead of drawing everything from scratch.\n"
 		+ "- Art helpers: image_info(path) gives an image's size/format; slice_sheet(path, cell_w, cell_h) cuts a sprite sheet into frame_0.png, frame_1.png ...; extract_zip(path, dest) unpacks a .zip asset pack into the project.\n"
 		+ "- A CollisionShape2D with no shape is a yellow warning and no collision. Give it a shape: set_node_property(node, \"shape\", \"RectangleShape2D:22x36\") (also CircleShape2D:16, CapsuleShape2D:11x36, BoxShape3D:1x1x1, SphereShape3D:0.5). Every StaticBody2D / CharacterBody2D / Area2D also needs a CollisionShape2D child with a shape.\n"
+		+ "- A CollisionShape2D has no texture and no visual. To show a floor, a platform or spikes, add a Sprite2D child to the body (create_node type=\"Sprite2D\" under Floor / Platform1 / Spikes), give it the texture (builtin_texture then set_node_property(\"Floor/Sprite2D\", \"texture\", \"res://art/grass.png\")), and put it at the centre of the CollisionShape2D. Never call set_node_property on a CollisionShape2D with \"texture\" - it always fails.\n"
 		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
 		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
 		+ "- get_warnings lists the yellow warning signs on the scene nodes (missing texture, empty collision shape, wrong child type). Check it after changing the scene.\n"
@@ -661,6 +662,9 @@ func _write_file(args: Dictionary) -> String:
 		var checked := _check_script(content)
 		content = checked[0]
 		problem = checked[1]
+		if problem != "":
+			broken[path] = problem
+			return "Error: not written. " + path + " was left exactly as it was, because the new text does not compile:\n" + problem + "\nFix the script and call write_file again."
 	var prev = null
 	if FileAccess.file_exists(path):
 		prev = FileAccess.get_file_as_string(path)
@@ -1056,7 +1060,14 @@ func _make_resource(spec: String) -> Resource:
 
 func _apply_property(node: Node, prop: String, value) -> String:
 	if not _has_property(node, prop):
-		return "Error: node '" + str(node.name) + "' has no property '" + prop + "'."
+		var hint := ""
+		if node is CollisionShape2D or node is CollisionPolygon2D or node is CollisionObject2D:
+			var body := str(node.get_parent().name) if node.get_parent() != null else str(node.name)
+			hint = (" A " + str(node.get_class()) + " has no visual, so it has no texture. Keep it for physics and add a "
+				+ "Sprite2D child to the body: create_node(name=\"Sprite2D\", parent_path=\"" + body
+				+ "\", type=\"Sprite2D\"), then set_node_property(\"" + body
+				+ "/Sprite2D\", \"texture\", \"res://art/stone.png\") and move the Sprite2D to the centre of the shape.")
+		return "Error: node '" + str(node.name) + "' has no property '" + prop + "'." + hint
 	if prop == "script":
 		var sp := str(value).strip_edges()
 		if sp == "":
@@ -1517,6 +1528,7 @@ func _builtin_texture(args: Dictionary) -> String:
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null:
 		fs.update_file(dest)
+		fs.reimport_files(PackedStringArray([dest]))
 	return "Copied built-in texture '%s' to %s (%d bytes). Use set_node_property(node, \"texture\", \"%s\")." % [name.get_basename(), dest, bytes.size(), dest]
 
 
