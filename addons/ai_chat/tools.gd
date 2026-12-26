@@ -30,6 +30,7 @@ func system_prompt() -> String:
 		+ "You can inspect and change the project through the tools below.\n"
 		+ "Rules:\n"
 		+ "- Inspect before you change: call get_scene_tree or read_file first.\n"
+		+ "- Never guess a Godot API. If you are not sure a method, property or signal exists (or what it is called in this Godot version), call godot_api first: godot_api(class=\"SpriteFrames\") or godot_api(search=\"texture_filter\").\n"
 		+ "- All paths are res:// paths, e.g. res://scripts/player.gd.\n"
 		+ "- Write GDScript for Godot 4.2 or later (no Godot 3 syntax).\n"
 		+ "- To change an existing script, read it, then call write_file with the full new file content.\n"
@@ -214,6 +215,20 @@ func tool_schemas() -> Array:
 		{
 			"type": "function",
 			"function": {
+				"name": "godot_api",
+				"description": "Look up what a Godot class actually has: its properties, methods (with argument types) and signals, from the running engine. Pass class=\"SpriteFrames\" for the whole class, or search=\"texture_filter\" to find which class has that member. Call this before writing code whenever you are not sure a method or property exists — do not guess Godot APIs.",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"class": {"type": "string", "description": "Class name, e.g. SpriteFrames, ImageTexture, CharacterBody2D."},
+						"search": {"type": "string", "description": "A member name to find across classes, e.g. texture_filter."},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
 				"name": "get_editor_errors",
 				"description": "Return the latest errors the Godot editor logged (script parse errors, runtime errors, failed loads) AND the errors the running game sent to the editor Debugger panel. Call this when a script has an error or something fails. Use clear=true to clear the list after reading it.",
 				"parameters": {
@@ -346,6 +361,8 @@ func call_tool(tname: String, args: Dictionary) -> String:
 			return _attach_script(args)
 		"save_scene":
 			return _save_scene()
+		"godot_api":
+			return _godot_api(args)
 		"get_editor_errors":
 			return _get_editor_errors(args)
 		"stop_scene":
@@ -1016,6 +1033,66 @@ func _generate_3d_model(args: Dictionary) -> String:
 		hf3d.space = space_arg
 	var r: Dictionary = await hf3d.generate(image)
 	return str(r.get("text", "Error: no result."))
+
+
+func _godot_api(args: Dictionary) -> String:
+	var cls := str(args.get("class", "")).strip_edges()
+	var search := str(args.get("search", "")).strip_edges()
+	if cls == "" and search == "":
+		return "Pass a class name, e.g. {\"class\": \"SpriteFrames\"}, or a member name to search, e.g. {\"search\": \"texture_filter\"}."
+	if cls != "":
+		if not ClassDB.class_exists(cls):
+			return "No class named '" + cls + "'. Check the spelling (e.g. SpriteFrames, ImageTexture, CanvasItem, CharacterBody2D)."
+		var out: Array = []
+		out.append(cls + "   inherits " + str(ClassDB.get_parent_class(cls)))
+		var props: Array = []
+		for p in ClassDB.class_get_property_list(cls, false):
+			var pname := str(p.get("name", ""))
+			if pname == "" or pname.begins_with("_") or pname == "script":
+				continue
+			props.append(pname + ": " + type_string(int(p.get("type", 0))))
+		out.append("")
+		out.append("properties: " + (", ".join(props) if props.size() > 0 else "(none)"))
+		var methods: Array = []
+		for m in ClassDB.class_get_method_list(cls, false):
+			var mname := str(m.get("name", ""))
+			if mname.begins_with("_"):
+				continue
+			var parts: Array = []
+			for a in m.get("args", []):
+				parts.append(str(a.get("name", "")) + ": " + type_string(int(a.get("type", 0))))
+			var sig := mname + "(" + ", ".join(parts) + ")"
+			var rt := int((m.get("return", {}) as Dictionary).get("type", 0))
+			if rt != TYPE_NIL:
+				sig += " -> " + type_string(rt)
+			methods.append(sig)
+		out.append("")
+		out.append("methods: " + (", ".join(methods) if methods.size() > 0 else "(none)"))
+		var sigs: Array = []
+		for sg in ClassDB.class_get_signal_list(cls, false):
+			sigs.append(str(sg.get("name", "")))
+		if sigs.size() > 0:
+			out.append("")
+			out.append("signals: " + ", ".join(sigs))
+		return "\n".join(out)
+	# search for a member name across classes
+	var hits: Array = []
+	for c in ClassDB.get_class_list():
+		if hits.size() >= 40:
+			break
+		if ClassDB.class_has_method(c, search):
+			hits.append(c + "." + search + "()")
+			continue
+		if ClassDB.class_has_integer_constant(c, search):
+			hits.append(c + "." + search + " (constant)")
+			continue
+		for p in ClassDB.class_get_property_list(c, false):
+			if str(p.get("name", "")) == search:
+				hits.append(c + "." + search + " (property)")
+				break
+	if hits.is_empty():
+		return "Nothing called '" + search + "' found on any Godot class. It probably does not exist — check the spelling."
+	return "Classes that have '" + search + "':\n" + "\n".join(hits)
 
 
 func _get_editor_errors(args: Dictionary) -> String:
