@@ -33,6 +33,7 @@ func system_prompt() -> String:
 		+ "- Never guess a Godot API. If you are not sure a method, property or signal exists (or what it is called in this Godot version), call godot_api first: godot_api(class=\"SpriteFrames\") or godot_api(search=\"texture_filter\").\n"
 		+ "- For simple art do not build textures with Image.set_pixel / ImageTexture. Draw the thing instead: a script with _draw() and draw_rect / draw_circle / draw_polygon on a Node2D or Sprite2D, or a ColorRect / Polygon2D node. Only reach for search_images + download_image when you really need a photo.\n"
 		+ "- All paths are res:// paths, e.g. res://scripts/player.gd.\n"
+		+ "- Put new scripts and scenes in the project root (res://player.gd, res://main.tscn), not inside a new folder: the editor does not always notice a folder created from outside, and scenes then fail with 'referenced non-existent resource'.\n"
 		+ "- Write GDScript for Godot 4.2 or later (no Godot 3 syntax).\n"
 		+ "- To change an existing script, read it, then call write_file with the full new file content.\n"
 		+ "- For scenes use get_scene_tree, create_node, set_node_property, delete_node, attach_script, save_scene.\n"
