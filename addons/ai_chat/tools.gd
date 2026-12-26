@@ -31,6 +31,7 @@ func system_prompt() -> String:
 		+ "Rules:\n"
 		+ "- Inspect before you change: call get_scene_tree or read_file first.\n"
 		+ "- Never guess a Godot API. If you are not sure a method, property or signal exists (or what it is called in this Godot version), call godot_api first: godot_api(class=\"SpriteFrames\") or godot_api(search=\"texture_filter\").\n"
+		+ "- For simple art do not build textures with Image.set_pixel / ImageTexture. Draw the thing instead: a script with _draw() and draw_rect / draw_circle / draw_polygon on a Node2D or Sprite2D, or a ColorRect / Polygon2D node. Only reach for search_images + download_image when you really need a photo.\n"
 		+ "- All paths are res:// paths, e.g. res://scripts/player.gd.\n"
 		+ "- Write GDScript for Godot 4.2 or later (no Godot 3 syntax).\n"
 		+ "- To change an existing script, read it, then call write_file with the full new file content.\n"
@@ -509,7 +510,7 @@ func _write_file(args: Dictionary) -> String:
 	# If this file is a scene that is open in the editor, reload it from disk
 	# now. Otherwise the editor notices the change later and pops the
 	# "Files have been modified outside Godot" dialog.
-	if path.ends_with(".tscn") or path.ends_with(".tres"):
+	if (path.ends_with(".tscn") or path.ends_with(".tres")) and not EditorInterface.is_playing_scene():
 		for open_scene in EditorInterface.get_open_scenes():
 			if open_scene == path:
 				EditorInterface.reload_scene_from_path(path)
@@ -1218,6 +1219,17 @@ func _run_scene_on_device(scene_path: String, frames: int, want_shot: bool) -> S
 		out.append("Compiled %d script(s): no errors." % cc["checked"])
 		out.append("This Godot version cannot start the game from a plugin (needs Godot 4.3+). Press the Play button yourself.")
 		return "\n".join(out)
+	# A Play-window run keeps running until it is stopped. If a previous run is
+	# still going, stop it first: starting another one on top of it is what
+	# makes the editor choke and can crash it.
+	if EditorInterface.is_playing_scene() and EditorInterface.has_method("stop_playing_scene"):
+		EditorInterface.stop_playing_scene()
+		var tw := Time.get_ticks_msec()
+		while EditorInterface.is_playing_scene() and Time.get_ticks_msec() - tw < 3000:
+			if tree != null:
+				await tree.process_frame
+			else:
+				break
 	var err_start := 0
 	if error_log != null:
 		err_start = error_log.entries.size()
