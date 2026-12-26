@@ -1684,9 +1684,23 @@ func _run_editor_script(args: Dictionary) -> String:
 	var obj = gd.new()
 	if obj == null:
 		return "Error: could not create the script object."
+	# Capture print() output too: the model often prints the file it read
+	# instead of returning it, and an empty answer made it loop.
+	var lg = _PrintLogger.new() if OS.has_method("add_logger") else null
+	if lg != null:
+		OS.add_logger(lg)
 	var r = obj.call("run")
+	if lg != null:
+		OS.remove_logger(lg)
+	var printed := ""
+	if lg != null:
+		printed = "\n".join(lg.lines).strip_edges()
 	if r == null:
-		return "OK (no return value)."
+		if printed != "":
+			return "OK. It printed:\n" + printed
+		return "OK (no return value). To get a value back, use `return ...` instead of print()."
+	if printed != "":
+		return "OK: " + str(r) + "\nIt printed:\n" + printed
 	return "OK: " + str(r)
 
 
@@ -1948,3 +1962,14 @@ func _clip(s: String, n: int) -> String:
 	if s.length() <= n:
 		return s
 	return s.substr(0, n) + " ...[truncated]"
+
+
+## Captures what a run_editor_script snippet prints, so the model can see it.
+class _PrintLogger extends Logger:
+	var lines: Array = []
+
+	func _log_message(message: String, error: bool) -> void:
+		lines.append(str(message))
+
+	func _log_error(function: String, file: String, line: int, code: String, rationale: String, editor_notify: bool, error_type: int, script_backtraces: Array) -> void:
+		pass

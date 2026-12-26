@@ -105,6 +105,10 @@ func _build_ui() -> void:
 	_status = Label.new()
 	_status.text = "Stopped"
 	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	# An autowrap Label reports a huge minimum height while its width is still
+	# tiny — that made the dock 6000 px tall and pushed the editor layout past
+	# the window, so nothing could scroll. Give it a width to wrap at.
+	_status.custom_minimum_size = Vector2(300, 0)
 	add_child(_status)
 
 	var urow := HBoxContainer.new()
@@ -127,6 +131,7 @@ func _build_ui() -> void:
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	hint.text = "In Indus Cowork: Connectors > Add your own connector > paste the URL above. Indus runs in the cloud, so a 127.0.0.1 URL only works locally: for Indus to reach it, run a tunnel (e.g. cloudflared tunnel --url http://127.0.0.1:8765) and paste the https URL it prints, with /mcp on the end."
 	hint.add_theme_color_override("font_color", Color(0.65, 0.65, 0.65))
+	hint.custom_minimum_size = Vector2(300, 0)
 	add_child(hint)
 
 	_log = RichTextLabel.new()
