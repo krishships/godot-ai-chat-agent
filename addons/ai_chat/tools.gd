@@ -40,6 +40,7 @@ func system_prompt() -> String:
 		+ "- Phone touch controls: put them in a CanvasLayer. Use Button nodes (text: left, right, jump) with focus_mode = FOCUS_NONE and connect button_down / button_up to set flags on the player (player.touch_left = true / false); read those flags next to Input.is_action_pressed in _physics_process. Make them at least 80x80 px, anchored to the bottom corners (left/right at the bottom-left, jump at the bottom-right). Buttons in a CanvasLayer get every finger at once, so hold-left + jump works. Other ways: TouchScreenButton, or _unhandled_input with InputEventScreenTouch (event.position.x < 300 = left, > 660 = right, y > 420 = jump). Keep keyboard input working too.\n"
 		+ "- Textures: a resource property also takes a path — set_node_property(\"Player/Sprite2D\", \"texture\", \"res://art/player.png\"). To make art from code: draw with _draw() + draw_rect / draw_circle, or build a NoiseTexture2D with a FastNoiseLite, a GradientTexture2D, or an Image + ImageTexture (Image.create(w, h, false, Image.FORMAT_RGBA8), set_pixel, ImageTexture.create_from_image). For a real picture: search_images then download_image into res://art/.\n"
 		+ "- A built-in texture pack ships with the addon: builtin_texture() lists it (grass, dirt, stone, water, brick, wood, knight, slime, coin, heart, spike, tree, cloud — 32x32 pixel art); builtin_texture(\"grass\", \"res://art/grass.png\") copies one into the project and returns its path. Use it for tiles, sprites, scattering, breaking (TileMap, Sprite2D, Polygon2D) instead of drawing everything from scratch.\n"
+		+ "- Art helpers: image_info(path) gives an image's size/format; slice_sheet(path, cell_w, cell_h) cuts a sprite sheet into frame_0.png, frame_1.png ...; extract_zip(path, dest) unpacks a .zip asset pack into the project.\n"
 		+ "- A CollisionShape2D with no shape is a yellow warning and no collision. Give it a shape: set_node_property(node, \"shape\", \"RectangleShape2D:22x36\") (also CircleShape2D:16, CapsuleShape2D:11x36, BoxShape3D:1x1x1, SphereShape3D:0.5). Every StaticBody2D / CharacterBody2D / Area2D also needs a CollisionShape2D child with a shape.\n"
 		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
 		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
@@ -261,6 +262,41 @@ func tool_schemas() -> Array:
 		{
 			"type": "function",
 			"function": {
+				"name": "extract_zip",
+				"description": "Extract a .zip inside the project (an asset pack you downloaded, a sprite pack) into a folder. Returns how many files were written.",
+				"parameters": {"type": "object", "properties": {
+					"path": {"type": "string", "description": "The .zip, e.g. res://downloads/pack.zip"},
+					"dest": {"type": "string", "description": "Folder to extract into (default: the zip's folder). e.g. res://art/pack/"}
+				}, "required": ["path"]},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "slice_sheet",
+				"description": "Cut a sprite sheet into individual frame PNGs: give the sheet path and the size of one cell. Writes frame_0.png, frame_1.png ... into the output folder and returns their paths.",
+				"parameters": {"type": "object", "properties": {
+					"path": {"type": "string", "description": "The sprite sheet image, e.g. res://art/player_sheet.png"},
+					"cell_w": {"type": "integer", "description": "Width of one frame in pixels"},
+					"cell_h": {"type": "integer", "description": "Height of one frame in pixels"},
+					"out_dir": {"type": "string", "description": "Where to write the frames (default res://art/frames/)"},
+					"prefix": {"type": "string", "description": "File name prefix (default frame_)"}
+				}, "required": ["path", "cell_w", "cell_h"]},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "image_info",
+				"description": "Size, format and alpha of an image in the project — call before slicing a sprite sheet or sizing a Sprite2D.",
+				"parameters": {"type": "object", "properties": {
+					"path": {"type": "string", "description": "Image path, e.g. res://art/player.png"}
+				}, "required": ["path"]},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
 				"name": "run_editor_script",
 				"description": "Run a GDScript snippet inside the editor. The snippet is the body of a function with full access to EditorInterface, ProjectSettings, EditorFileSystem, EditorExport, ClassDB, ResourceLoader — anything the editor itself can do: change project settings, set resource properties the other tools cannot, reimport files, edit export presets, add autoloads, change the main scene, open/save scenes. Return a value with return ... to see it. Use this whenever no other tool can do the job.",
 				"parameters": {
@@ -426,6 +462,12 @@ func call_tool(tname: String, args: Dictionary) -> String:
 			return _save_scene()
 		"builtin_texture":
 			return _builtin_texture(args)
+		"extract_zip":
+			return _extract_zip(args)
+		"slice_sheet":
+			return _slice_sheet(args)
+		"image_info":
+			return _image_info(args)
 		"run_editor_script":
 			return _run_editor_script(args)
 		"set_project_setting":
@@ -1233,6 +1275,108 @@ func _builtin_texture(args: Dictionary) -> String:
 	if fs != null:
 		fs.update_file(dest)
 	return "Copied built-in texture '%s' to %s (%d bytes). Use set_node_property(node, \"texture\", \"%s\")." % [name.get_basename(), dest, bytes.size(), dest]
+
+
+func _image_info(args: Dictionary) -> String:
+	var path := str(args.get("path", "")).strip_edges()
+	var perr := _check_path(path)
+	if perr != "":
+		return perr
+	if not FileAccess.file_exists(path):
+		return "Error: file not found: " + path
+	var img := Image.new()
+	var err := img.load(path)
+	if err != OK:
+		return "Error: '" + path + "' is not an image Godot can read (" + error_string(err) + ")."
+	return "%s: %d x %d px, format %s, has alpha: %s" % [path, img.get_width(), img.get_height(), str(img.get_format()), str(img.detect_alpha() != Image.ALPHA_NONE)]
+
+
+func _slice_sheet(args: Dictionary) -> String:
+	var path := str(args.get("path", "")).strip_edges()
+	var perr := _check_path(path)
+	if perr != "":
+		return perr
+	if not FileAccess.file_exists(path):
+		return "Error: file not found: " + path
+	var cw := int(args.get("cell_w", 0))
+	var ch := int(args.get("cell_h", 0))
+	if cw <= 0 or ch <= 0:
+		return "Error: cell_w and cell_h must be positive. Call image_info(path) first to see the sheet size."
+	var out_dir := str(args.get("out_dir", "res://art/frames/")).strip_edges()
+	var prefix := str(args.get("prefix", "frame_")).strip_edges()
+	if prefix == "":
+		prefix = "frame_"
+	perr = _check_path(out_dir)
+	if perr != "":
+		return perr
+	var img := Image.new()
+	if img.load(path) != OK:
+		return "Error: could not read the image " + path
+	var cols := img.get_width() / cw
+	var rows := img.get_height() / ch
+	if cols < 1 or rows < 1:
+		return "Error: %dx%d cell does not fit a %dx%d image." % [cw, ch, img.get_width(), img.get_height()]
+	if not DirAccess.dir_exists_absolute(out_dir):
+		DirAccess.make_dir_recursive_absolute(out_dir)
+	var written: Array = []
+	var idx := 0
+	for r in range(rows):
+		for c in range(cols):
+			var sub := img.get_region(Rect2i(c * cw, r * ch, cw, ch))
+			var out := out_dir.path_join(prefix + str(idx) + ".png")
+			if sub.save_png(out) != OK:
+				return "Error: could not write " + out
+			written.append(out)
+			idx += 1
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null:
+		fs.update_file(written[0])
+	return "Wrote %d frame(s) of %dx%d from %s into %s: %s" % [written.size(), cw, ch, path, out_dir, ", ".join(written).substr(0, 600)]
+
+
+func _extract_zip(args: Dictionary) -> String:
+	var path := str(args.get("path", "")).strip_edges()
+	var perr := _check_path(path)
+	if perr != "":
+		return perr
+	if not FileAccess.file_exists(path):
+		return "Error: file not found: " + path
+	var dest := str(args.get("dest", "")).strip_edges()
+	if dest == "":
+		dest = path.get_base_dir()
+	perr = _check_path(dest)
+	if perr != "":
+		return perr
+	var zr := ZIPReader.new()
+	if zr.open(path) != OK:
+		return "Error: could not open " + path + " as a zip."
+	var files := zr.get_files()
+	var count := 0
+	var skipped := 0
+	for f in files:
+		if f.ends_with("/"):
+			continue
+		var rel := str(f).replace("\\", "/")
+		if rel.contains("..") or rel.begins_with("/"):
+			skipped += 1
+			continue
+		var out := dest.path_join(rel)
+		var ddir := out.get_base_dir()
+		if not DirAccess.dir_exists_absolute(ddir):
+			DirAccess.make_dir_recursive_absolute(ddir)
+		var data := zr.read_file(f)
+		var fw := FileAccess.open(out, FileAccess.WRITE)
+		if fw == null:
+			skipped += 1
+			continue
+		fw.store_buffer(data)
+		fw.close()
+		count += 1
+	zr.close()
+	var msg := "Extracted %d file(s) from %s into %s." % [count, path, dest]
+	if skipped > 0:
+		msg += " Skipped %d (unsafe path or could not write)." % skipped
+	return msg
 
 
 func _run_editor_script(args: Dictionary) -> String:
