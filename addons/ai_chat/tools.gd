@@ -36,6 +36,7 @@ func system_prompt() -> String:
 		+ "- Write GDScript for Godot 4.2 or later (no Godot 3 syntax).\n"
 		+ "- To change an existing script, read it, then call write_file with the full new file content.\n"
 		+ "- For scenes use get_scene_tree, create_node, set_node_property, delete_node, attach_script, save_scene.\n"
+		+ "- A CollisionShape2D with no shape is a yellow warning and no collision. Give it a shape: set_node_property(node, \"shape\", \"RectangleShape2D:22x36\") (also CircleShape2D:16, CapsuleShape2D:11x36, BoxShape3D:1x1x1, SphereShape3D:0.5). Every StaticBody2D / CharacterBody2D / Area2D also needs a CollisionShape2D child with a shape.\n"
 		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
 		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
 		+ "- get_warnings lists the yellow warning signs on the scene nodes (missing texture, empty collision shape, wrong child type). Check it after changing the scene.\n"
@@ -175,7 +176,7 @@ func tool_schemas() -> Array:
 			"type": "function",
 			"function": {
 				"name": "set_node_property",
-				"description": "Set a property on a node in the currently edited scene, with undo support. Values for vector/color/etc. properties are given as strings like 'Vector2(10, 20)' or 'Color(1, 0, 0, 1)'.",
+				"description": "Set a property on a node in the currently edited scene, with undo support. Values for vector/color/etc. properties are given as strings like 'Vector2(10, 20)' or 'Color(1, 0, 0, 1)'. A resource property (CollisionShape2D.shape, ...) takes a spec: 'RectangleShape2D:22x36', 'CircleShape2D:16', 'CapsuleShape2D:11x36', 'BoxShape3D:1x1x1', 'SphereShape3D:0.5'.",
 				"parameters": {
 					"type": "object",
 					"properties": {
@@ -670,6 +671,51 @@ func _parse_value(value, current):
 	return value
 
 
+## Build a small resource from a one-line spec, so a tool call can fill a
+## resource-typed property (CollisionShape2D.shape, ...) the way the inspector
+## would. Shapes: "RectangleShape2D:22x36", "CircleShape2D:16",
+## "CapsuleShape2D:11x36". Returns null when the spec is not recognised.
+func _make_resource(spec: String) -> Resource:
+	var parts := spec.split(":", true, 1)
+	if parts.size() != 2:
+		return null
+	var kind := parts[0].strip_edges()
+	var arg := parts[1].strip_edges()
+	var nums: Array = []
+	for piece in arg.split("x"):
+		nums.append(float(piece.strip_edges()))
+	match kind:
+		"RectangleShape2D":
+			var r := RectangleShape2D.new()
+			if nums.size() >= 2:
+				r.size = Vector2(nums[0], nums[1])
+			elif nums.size() == 1:
+				r.size = Vector2(nums[0], nums[0])
+			return r
+		"CircleShape2D":
+			var c := CircleShape2D.new()
+			if nums.size() >= 1:
+				c.radius = nums[0]
+			return c
+		"CapsuleShape2D":
+			var cp := CapsuleShape2D.new()
+			if nums.size() >= 2:
+				cp.radius = nums[0]
+				cp.height = nums[1]
+			return cp
+		"BoxShape3D":
+			var b := BoxShape3D.new()
+			if nums.size() >= 3:
+				b.size = Vector3(nums[0], nums[1], nums[2])
+			return b
+		"SphereShape3D":
+			var sp := SphereShape3D.new()
+			if nums.size() >= 1:
+				sp.radius = nums[0]
+			return sp
+	return null
+
+
 func _apply_property(node: Node, prop: String, value) -> String:
 	if not _has_property(node, prop):
 		return "Error: node '" + str(node.name) + "' has no property '" + prop + "'."
@@ -685,6 +731,10 @@ func _apply_property(node: Node, prop: String, value) -> String:
 		return "Set script of " + str(node.name) + " to " + sp + "."
 	var cur = node.get(prop)
 	var v = _parse_value(value, cur)
+	if typeof(cur) == TYPE_OBJECT and value is String:
+		var made := _make_resource(str(value))
+		if made != null:
+			v = made
 	var ur := plugin.get_undo_redo()
 	ur.create_action("AI: set " + prop + " on " + str(node.name))
 	ur.add_do_property(node, prop, v)
