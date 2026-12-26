@@ -39,6 +39,7 @@ func system_prompt() -> String:
 		+ "- You can change anything in the project. set_project_setting(name, value) reads or writes project.godot (main scene, window size, gravity, autoloads, renderer). run_editor_script(code) runs GDScript inside the editor with EditorInterface / ProjectSettings / EditorFileSystem / EditorExport — use it for anything no other tool covers (resource properties, reimport, export presets). Only two things are off limits: res://addons/ai_chat/ and the .godot/ cache.\n"
 		+ "- Phone touch controls: put them in a CanvasLayer. Use Button nodes (text: left, right, jump) with focus_mode = FOCUS_NONE and connect button_down / button_up to set flags on the player (player.touch_left = true / false); read those flags next to Input.is_action_pressed in _physics_process. Make them at least 80x80 px, anchored to the bottom corners (left/right at the bottom-left, jump at the bottom-right). Buttons in a CanvasLayer get every finger at once, so hold-left + jump works. Other ways: TouchScreenButton, or _unhandled_input with InputEventScreenTouch (event.position.x < 300 = left, > 660 = right, y > 420 = jump). Keep keyboard input working too.\n"
 		+ "- Textures: a resource property also takes a path — set_node_property(\"Player/Sprite2D\", \"texture\", \"res://art/player.png\"). To make art from code: draw with _draw() + draw_rect / draw_circle, or build a NoiseTexture2D with a FastNoiseLite, a GradientTexture2D, or an Image + ImageTexture (Image.create(w, h, false, Image.FORMAT_RGBA8), set_pixel, ImageTexture.create_from_image). For a real picture: search_images then download_image into res://art/.\n"
+		+ "- A built-in texture pack ships with the addon: builtin_texture() lists it (grass, dirt, stone, water, brick, wood, knight, slime, coin, heart, spike, tree, cloud — 32x32 pixel art); builtin_texture(\"grass\", \"res://art/grass.png\") copies one into the project and returns its path. Use it for tiles, sprites, scattering, breaking (TileMap, Sprite2D, Polygon2D) instead of drawing everything from scratch.\n"
 		+ "- A CollisionShape2D with no shape is a yellow warning and no collision. Give it a shape: set_node_property(node, \"shape\", \"RectangleShape2D:22x36\") (also CircleShape2D:16, CapsuleShape2D:11x36, BoxShape3D:1x1x1, SphereShape3D:0.5). Every StaticBody2D / CharacterBody2D / Area2D also needs a CollisionShape2D child with a shape.\n"
 		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
 		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
@@ -246,6 +247,20 @@ func tool_schemas() -> Array:
 		{
 			"type": "function",
 			"function": {
+				"name": "builtin_texture",
+				"description": "Built-in 2D texture pack that ships with this addon (32x32 pixel art tiles and sprites: grass, dirt, stone, water, brick, wood, knight, slime, coin, heart, spike, tree, cloud). Call with no arguments to list them; call with name (and optional path, default res://art/<name>.png) to copy one into the project and get its path for set_node_property(node, \"texture\", path).",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"name": {"type": "string", "description": "Texture name, e.g. grass. Leave out to list them."},
+						"path": {"type": "string", "description": "Where to copy it, e.g. res://art/grass.png (default res://art/<name>.png)."},
+					},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
 				"name": "run_editor_script",
 				"description": "Run a GDScript snippet inside the editor. The snippet is the body of a function with full access to EditorInterface, ProjectSettings, EditorFileSystem, EditorExport, ClassDB, ResourceLoader — anything the editor itself can do: change project settings, set resource properties the other tools cannot, reimport files, edit export presets, add autoloads, change the main scene, open/save scenes. Return a value with return ... to see it. Use this whenever no other tool can do the job.",
 				"parameters": {
@@ -409,6 +424,8 @@ func call_tool(tname: String, args: Dictionary) -> String:
 			return _attach_script(args)
 		"save_scene":
 			return _save_scene()
+		"builtin_texture":
+			return _builtin_texture(args)
 		"run_editor_script":
 			return _run_editor_script(args)
 		"set_project_setting":
@@ -1167,6 +1184,55 @@ func _generate_3d_model(args: Dictionary) -> String:
 		hf3d.space = space_arg
 	var r: Dictionary = await hf3d.generate(image)
 	return str(r.get("text", "Error: no result."))
+
+
+func _builtin_texture(args: Dictionary) -> String:
+	var dir := "res://addons/ai_chat/textures/"
+	var name := str(args.get("name", "")).strip_edges().to_lower()
+	if name == "":
+		var d := DirAccess.open(dir)
+		if d == null:
+			return "No built-in textures."
+		var names: Array = []
+		d.list_dir_begin()
+		var f := d.get_next()
+		while f != "":
+			if f.ends_with(".png") and not f.ends_with(".import"):
+				names.append(f.get_basename())
+			f = d.get_next()
+		d.list_dir_end()
+		names.sort()
+		return "Built-in textures (%d): %s\nCopy one with builtin_texture(name, path), e.g. builtin_texture(\"grass\", \"res://art/grass.png\")." % [names.size(), ", ".join(names)]
+	if not name.ends_with(".png"):
+		name += ".png"
+	var src := dir + name
+	if not FileAccess.file_exists(src):
+		return "No built-in texture named '" + name.get_basename() + "'. Call builtin_texture() to list them."
+	var dest := str(args.get("path", "")).strip_edges()
+	if dest == "":
+		dest = "res://art/" + name
+	elif not dest.begins_with("res://"):
+		dest = "res://art/" + dest
+	if not dest.ends_with(".png"):
+		dest += ".png"
+	var perr := _check_path(dest)
+	if perr != "":
+		return perr
+	var bytes := FileAccess.get_file_as_bytes(src)
+	if bytes.is_empty():
+		return "Error: could not read the built-in texture."
+	var ddir := dest.get_base_dir()
+	if not DirAccess.dir_exists_absolute(ddir):
+		DirAccess.make_dir_recursive_absolute(ddir)
+	var fw := FileAccess.open(dest, FileAccess.WRITE)
+	if fw == null:
+		return "Error: could not write " + dest
+	fw.store_buffer(bytes)
+	fw.close()
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null:
+		fs.update_file(dest)
+	return "Copied built-in texture '%s' to %s (%d bytes). Use set_node_property(node, \"texture\", \"%s\")." % [name.get_basename(), dest, bytes.size(), dest]
 
 
 func _run_editor_script(args: Dictionary) -> String:
