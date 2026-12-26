@@ -1402,17 +1402,15 @@ func _run_editor_script(args: Dictionary) -> String:
 	var code := str(args.get("code", ""))
 	if code.strip_edges() == "":
 		return "Error: empty code."
-	# Build "extends RefCounted / func run():" and indent the snippet. The
-	# snippet's own indentation is normalised to tabs first: models mix 4
-	# spaces and tabs, and GDScript refuses mixed indentation.
-	var src := "extends RefCounted\nfunc run():\n"
-	var any := false
+	# Normalise indentation first: models mix 4 spaces and tabs, and GDScript
+	# refuses mixed indentation.
+	var norm: Array = []
+	var defines_func := ""
 	for line in code.split("\n"):
 		var l := str(line).strip_edges(false, true)
 		if l.strip_edges() == "":
-			src += "\n"
+			norm.append("")
 			continue
-		any = true
 		var indent := ""
 		var rest := l
 		while rest.begins_with("\t") or rest.begins_with("    ") or rest.begins_with("  "):
@@ -1426,9 +1424,22 @@ func _run_editor_script(args: Dictionary) -> String:
 				indent += "\t"
 				rest = rest.substr(2)
 		rest = rest.lstrip(" ")
-		src += "\t" + indent + rest + "\n"
-	if not any:
-		return "Error: empty code."
+		norm.append(indent + rest)
+		if indent == "" and rest.begins_with("func "):
+			var nm := rest.substr(5)
+			var p := nm.find("(")
+			if p > 0:
+				defines_func = nm.substr(0, p).strip_edges()
+	var src := ""
+	if defines_func != "":
+		# The snippet defines its own function(s) — a bare "func x():" inside
+		# run() would be a lambda. Use the snippet as the class body and call
+		# the first function.
+		src = "extends RefCounted\n" + "\n".join(norm) + "\nfunc run():\n\tvar __r = " + defines_func + "()\n\treturn __r\n"
+	else:
+		src = "extends RefCounted\nfunc run():\n"
+		for l in norm:
+			src += ("\t" + l + "\n") if l != "" else "\n"
 	var before := 0
 	if error_log != null:
 		before = error_log.entries.size()
