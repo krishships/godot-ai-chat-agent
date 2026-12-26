@@ -37,8 +37,12 @@ func _setup_session(session_id: int) -> void:
 func _on_debug_data(message: String, data: Array) -> void:
 	if message != "error" or data.is_empty():
 		return
-	var err = data[0]
-	if not (err is Array) or err.size() < 10:
+	# Godot 4.8 sends the error fields as the data array itself; older
+	# versions wrapped them in data[0].
+	var err = data
+	if err[0] is Array:
+		err = err[0]
+	if err.size() < 10:
 		return
 	# wire format: hr, min, sec, msec, source_file, source_func, source_line,
 	# error, error_descr, warning, stack size, ...
