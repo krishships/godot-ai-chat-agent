@@ -52,9 +52,9 @@ func _on_debug_data(message: String, data: Array) -> void:
 	var condition := str(err[7])
 	var description := str(err[8])
 	var is_warning := bool(err[9])
-	if is_warning:
-		return
 	var text := description if description != "" else condition
+	if is_warning:
+		text = "warning: " + text
 	if source_func != "":
 		text = source_func + ": " + text
 	if source_file != "":

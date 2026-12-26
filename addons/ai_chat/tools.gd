@@ -37,6 +37,7 @@ func system_prompt() -> String:
 		+ "- For scenes use get_scene_tree, create_node, set_node_property, delete_node, attach_script, save_scene.\n"
 		+ "- After changing code, call run_scene to verify: it returns console output, errors and a screenshot path. Fix errors and re-run until clean.\n"
 		+ "- If a script fails to compile or the editor shows an error, call get_editor_errors to read the exact message (file, line, text), fix it, then run_scene again.\n"
+		+ "- get_warnings lists the yellow warning signs on the scene nodes (missing texture, empty collision shape, wrong child type). Check it after changing the scene.\n"
 		+ "- On a PC you can also run Blender headless: run_blender(script) executes your bpy Python in `blender --background --python` and returns its output. Export .glb files to res://models/ and then add them to a scene.\n"
 		+ "- Need art? search_images finds openly licensed pictures; download_image saves one into the project; generate_3d_model turns an image into a .glb.\n"
 		+ "- To turn an image in the project into a 3D model (e.g. a car photo at res://art/car.png), call generate_3d_model with that res:// path. It uses a free Hugging Face Space and saves a .glb under res://models/. Then place it in a scene (MeshInstance3D with that mesh).\n"
@@ -111,6 +112,17 @@ func tool_schemas() -> Array:
 						"path_prefix": {"type": "string", "description": "Optional res:// folder to limit the search to, e.g. res://scripts/"},
 					},
 					"required": ["query"],
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": {
+				"name": "get_warnings",
+				"description": "List the editor configuration warnings on the nodes of the open scene (the yellow warning sign next to a node in the Scene tree): missing texture, empty shape, missing script, wrong child type, and any _get_configuration_warnings() the node scripts define.",
+				"parameters": {
+					"type": "object",
+					"properties": {},
 				},
 			},
 		},
@@ -347,6 +359,8 @@ func call_tool(tname: String, args: Dictionary) -> String:
 			return _write_file(args)
 		"search_files":
 			return _search_files(args)
+		"get_warnings":
+			return _get_warnings()
 		"get_scene_tree":
 			return _get_scene_tree(args)
 		"open_scene":
@@ -537,6 +551,25 @@ func _current_scene_path() -> String:
 	if root != null and root.scene_file_path != "":
 		return root.scene_file_path
 	return ""
+
+
+func _get_warnings() -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "No scene is open."
+	var lines: Array = []
+	_collect_warnings(root, lines)
+	if lines.is_empty():
+		return "No configuration warnings in " + str(root.name) + "."
+	return "Configuration warnings (%d):\n" % lines.size() + "\n".join(lines)
+
+
+func _collect_warnings(node: Node, lines: Array) -> void:
+	if node.has_method("get_configuration_warnings"):
+		for w in node.get_configuration_warnings():
+			lines.append(str(node.get_path()) + ": " + str(w))
+	for c in node.get_children():
+		_collect_warnings(c, lines)
 
 
 func _get_scene_tree(args: Dictionary) -> String:
