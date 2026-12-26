@@ -39,6 +39,7 @@ func system_prompt() -> String:
 		+ "- You can change anything in the project. set_project_setting(name, value) reads or writes project.godot (main scene, window size, gravity, autoloads, renderer). run_editor_script(code) runs GDScript inside the editor with EditorInterface / ProjectSettings / EditorFileSystem / EditorExport — use it for anything no other tool covers (resource properties, reimport, export presets). Only two things are off limits: res://addons/ai_chat/ and the .godot/ cache.\n"
 		+ "- Phone touch controls: put them in a CanvasLayer. Use Button nodes (text: left, right, jump) with focus_mode = FOCUS_NONE and connect button_down / button_up to set flags on the player (player.touch_left = true / false); read those flags next to Input.is_action_pressed in _physics_process. Make them at least 80x80 px, anchored to the bottom corners (left/right at the bottom-left, jump at the bottom-right). Buttons in a CanvasLayer get every finger at once, so hold-left + jump works. Other ways: TouchScreenButton, or _unhandled_input with InputEventScreenTouch (event.position.x < 300 = left, > 660 = right, y > 420 = jump). Keep keyboard input working too.\n"
 		+ "- Textures: a resource property also takes a path — set_node_property(\"Player/Sprite2D\", \"texture\", \"res://art/player.png\"). To make art from code: draw with _draw() + draw_rect / draw_circle, or build a NoiseTexture2D with a FastNoiseLite, a GradientTexture2D, or an Image + ImageTexture (Image.create(w, h, false, Image.FORMAT_RGBA8), set_pixel, ImageTexture.create_from_image). For a real picture: search_images then download_image into res://art/.\n"
+		+ "- preload() needs the file to exist when the script compiles — use load() for a scene or resource you may create later. In run_editor_script, indent the body of if/for one level; spaces or tabs both work, they are converted.\n"
 		+ "- A built-in texture pack ships with the addon: builtin_texture() lists it (grass, dirt, stone, water, brick, wood, knight, slime, coin, heart, spike, tree, cloud — 32x32 pixel art); builtin_texture(\"grass\", \"res://art/grass.png\") copies one into the project and returns its path. Use it for tiles, sprites, scattering, breaking (TileMap, Sprite2D, Polygon2D) instead of drawing everything from scratch.\n"
 		+ "- Art helpers: image_info(path) gives an image's size/format; slice_sheet(path, cell_w, cell_h) cuts a sprite sheet into frame_0.png, frame_1.png ...; extract_zip(path, dest) unpacks a .zip asset pack into the project.\n"
 		+ "- A CollisionShape2D with no shape is a yellow warning and no collision. Give it a shape: set_node_property(node, \"shape\", \"RectangleShape2D:22x36\") (also CircleShape2D:16, CapsuleShape2D:11x36, BoxShape3D:1x1x1, SphereShape3D:0.5). Every StaticBody2D / CharacterBody2D / Area2D also needs a CollisionShape2D child with a shape.\n"
@@ -1383,13 +1384,50 @@ func _run_editor_script(args: Dictionary) -> String:
 	var code := str(args.get("code", ""))
 	if code.strip_edges() == "":
 		return "Error: empty code."
+	# Build "extends RefCounted / func run():" and indent the snippet. The
+	# snippet's own indentation is normalised to tabs first: models mix 4
+	# spaces and tabs, and GDScript refuses mixed indentation.
 	var src := "extends RefCounted\nfunc run():\n"
+	var any := false
 	for line in code.split("\n"):
-		src += "\t" + line + "\n"
+		var l := str(line).strip_edges(false, true)
+		if l.strip_edges() == "":
+			src += "\n"
+			continue
+		any = true
+		var indent := ""
+		var rest := l
+		while rest.begins_with("\t") or rest.begins_with("    ") or rest.begins_with("  "):
+			if rest.begins_with("\t"):
+				indent += "\t"
+				rest = rest.substr(1)
+			elif rest.begins_with("    "):
+				indent += "\t"
+				rest = rest.substr(4)
+			else:
+				indent += "\t"
+				rest = rest.substr(2)
+		rest = rest.lstrip(" ")
+		src += "\t" + indent + rest + "\n"
+	if not any:
+		return "Error: empty code."
+	var before := 0
+	if error_log != null:
+		before = error_log.entries.size()
 	var gd := GDScript.new()
 	gd.source_code = src
 	if gd.reload() != OK:
-		return "Error: the script did not compile. Check the syntax (indent every line inside an if/for)."
+		var errs: Array = []
+		if error_log != null:
+			var arr: Array = error_log.entries
+			for i in range(before, arr.size()):
+				errs.append(str(arr[i]))
+		var msg := "Error: the script did not compile."
+		if errs.size() > 0:
+			msg += "\n" + "\n".join(errs.slice(0, 8))
+		else:
+			msg += " Check the syntax: indentation inside if/for, colons, and that every name exists."
+		return msg
 	var obj = gd.new()
 	if obj == null:
 		return "Error: could not create the script object."
