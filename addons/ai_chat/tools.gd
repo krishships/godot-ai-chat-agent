@@ -18,6 +18,12 @@ var openverse_base := "https://api.openverse.org"
 var blender_path := ""
 
 
+## True on a phone — or when AI_CHAT_PHONE=1 is set in the environment, so the
+## phone code paths can be tested on a desktop.
+static func is_phone() -> bool:
+	return OS.has_feature("mobile") or OS.get_environment("AI_CHAT_PHONE") == "1"
+
+
 # ---------------------------------------------------------------------------
 # Schemas
 # ---------------------------------------------------------------------------
@@ -1008,8 +1014,8 @@ func _run_scene(args: Dictionary) -> String:
 	var presses: Array = []
 	if args.get("press", null) is Array:
 		presses = args["press"]
-	if OS.get_name() == "Android":
-		# Android cannot start a second Godot process: use the editor's own Play instead.
+	if is_phone():
+		# A phone cannot start a second Godot process: use the editor's own Play instead.
 		return await _run_scene_on_device(scene_path, frames, want_shot)
 	var out_dir := OS.get_user_data_dir().path_join("ai_chat_playtest")
 	DirAccess.make_dir_recursive_absolute(out_dir)
@@ -1091,7 +1097,7 @@ func _run_scene(args: Dictionary) -> String:
 
 
 func _run_blender(args: Dictionary) -> String:
-	if OS.get_name() == "Android":
+	if is_phone():
 		return "Blender is not available on Android — there is no Blender build for phones. Run the addon on Windows, macOS or Linux to use Blender."
 	var script := str(args.get("script", ""))
 	var sp := str(args.get("script_path", "")).strip_edges()

@@ -220,7 +220,8 @@ func _build_ui() -> void:
 ## On a phone the editor font is tiny and buttons are hard to hit, so the dock
 ## gets bigger text and taller touch targets there.
 func _apply_mobile_sizes() -> void:
-	if not OS.has_feature("mobile"):
+	# AI_CHAT_PHONE=1 forces the phone layout on a desktop, for testing.
+	if not (OS.has_feature("mobile") or OS.get_environment("AI_CHAT_PHONE") == "1"):
 		return
 	custom_minimum_size = Vector2(340, 520)
 	for node in find_children("*", "Button", true, false):
