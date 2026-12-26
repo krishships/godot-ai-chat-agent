@@ -7,7 +7,13 @@ signal entry(role: String, text: String)
 signal busy_changed(is_busy: bool)
 
 const SETTINGS_PATH := "user://ai_chat_agent.cfg"
-const MAX_HISTORY_CHARS := 600000
+const MAX_HISTORY_CHARS := 300000
+## Room for reasoning plus a whole file in one write_file call.
+const MAX_OUTPUT_TOKENS := 16384
+## Stop the run when the same call gives the same answer this many times.
+const MAX_SAME_CALL := 4
+const MAX_NUDGES := 3
+const AUTO_TAG := "[automatic check]"
 
 var api_base_url := "https://api.sarvam.ai/v2"
 var api_key := ""
@@ -24,9 +30,7 @@ var tools = null
 var history: Array = []
 var busy := false
 var stop_requested := false
-var _last_sig := ""
-var _last_result := ""
-var _repeat_count := 0
+var _seen: Dictionary = {}
 
 
 func _init() -> void:
@@ -84,6 +88,10 @@ func send_user_message(text: String) -> void:
 
 
 func _run() -> void:
+	_seen.clear()
+	if tools.has_method("new_turn"):
+		tools.new_turn()
+	var nudges := 0
 	var step := 0
 	while step < max_steps:
 		if stop_requested:
@@ -99,6 +107,17 @@ func _run() -> void:
 		var calls: Array = []
 		if msg.get("tool_calls") != null:
 			calls = msg["tool_calls"]
+		var cut_off := str(reply["choices"][0].get("finish_reason", "")) == "length"
+		# A cut-off call has broken JSON in it. Keep a valid copy in the history,
+		# or the API can reject every request after this one.
+		var bad_args: Dictionary = {}
+		for i in calls.size():
+			var f: Dictionary = calls[i].get("function", {})
+			var a := str(f.get("arguments", ""))
+			var j := JSON.new()
+			if a.strip_edges() != "" and not (j.parse(a) == OK and j.data is Dictionary):
+				bad_args[str(calls[i].get("id", ""))] = true
+				f["arguments"] = "{}"
 		var assistant: Dictionary = {"role": "assistant", "content": str(content)}
 		if calls.size() > 0:
 			assistant["tool_calls"] = calls
@@ -106,7 +125,23 @@ func _run() -> void:
 		if str(content).strip_edges() != "":
 			entry.emit("assistant", str(content))
 		if calls.is_empty():
-			return
+			if cut_off:
+				entry.emit("system", "The reply hit the output limit and was cut off. Send 'continue'.")
+				return
+			var problems := ""
+			if tools.has_method("open_problems"):
+				problems = tools.open_problems()
+			if problems == "":
+				return
+			if nudges >= MAX_NUDGES:
+				entry.emit("system", "Still broken:\n" + problems)
+				return
+			nudges += 1
+			step += 1
+			entry.emit("system", "Not done yet, sending the problems back to the model:\n" + problems)
+			history.append({"role": "user", "content": AUTO_TAG + " You are not done. Fix these first, then run_scene:\n" + problems})
+			continue
+		var looping := ""
 		for call in calls:
 			var call_id := str(call.get("id", ""))
 			if stop_requested:
@@ -121,22 +156,37 @@ func _run() -> void:
 				if p is Dictionary:
 					parsed = p
 			entry.emit("tool", "> " + fname + "(" + _clip(raw_args, 400) + ")")
-			var result := str(await tools.call_tool(fname, parsed))
-			var sig := fname + "|" + raw_args
-			if sig == _last_sig and result == _last_result:
-				_repeat_count += 1
+			var result := ""
+			if bad_args.has(call_id):
+				result = "Error: the arguments of " + fname + " were not valid JSON"
+				if cut_off:
+					result += " because the reply was cut off. Send less at once: a shorter file, or split it into two scripts."
+				else:
+					result += ". Send them again as one valid JSON object, with newlines and quotes escaped."
 			else:
-				_repeat_count = 0
-			_last_sig = sig
-			_last_result = result
-			if _repeat_count >= 1:
-				result += "\n[You have now called " + fname + " with the same arguments " + str(_repeat_count + 1) + " times and got the same answer. Stop repeating it. Read the error text, change something, or call godot_api to check the exact name.]"
+				result = str(await tools.call_tool(fname, parsed))
+			var ids := RegEx.create_from_string("gdscript://-?[0-9]+(\\.gd)?")
+			result = ids.sub(result, "snippet", true)
+			# The same error again counts even if the code was changed a little.
+			var sig := fname + "|" + ("" if result.begins_with("Error") else raw_args) + "|" + result
+			var times := int(_seen.get(sig, 0)) + 1
+			# A real change to the project makes older answers stale.
+			if times == 1 and not result.begins_with("Error") and fname in ["write_file", "create_node", "set_node_property", "delete_node", "attach_script", "set_project_setting", "run_editor_script"]:
+				_seen.clear()
+			_seen[sig] = times
+			if times >= MAX_SAME_CALL:
+				looping = fname
+			elif times >= 2:
+				result += "\n[You have called " + fname + " " + str(times) + " times and got the same answer. Stop repeating it. Read the error text, change something, or call godot_api to check the exact name.]"
 			entry.emit("tool", _clip(result, 1500))
 			history.append({"role": "tool", "tool_call_id": call_id, "content": result})
 			if send_screenshots and tools.last_images.size() > 0:
 				for img_path in tools.last_images:
 					_attach_image(img_path)
 				tools.last_images.clear()
+		if looping != "":
+			entry.emit("system", "Stopped: the model kept repeating " + looping + " with the same result. Tell it what to try instead.")
+			return
 		step += 1
 	if step >= max_steps:
 		entry.emit("system", "Reached the step limit (%d). Send another message to continue." % max_steps)
@@ -179,7 +229,11 @@ func _chat() -> Variant:
 		"tools": tools.tool_schemas(),
 		"tool_choice": "auto",
 		"temperature": temperature,
+		"max_tokens": MAX_OUTPUT_TOKENS,
 	}
+	# More thinking gives noticeably more careful code on Sarvam.
+	if model == "sarvam-105b":
+		body["reasoning_effort"] = "high"
 	var url := api_base_url.strip_edges().rstrip("/") + "/chat/completions"
 	var headers := [
 		"Content-Type: application/json",
@@ -191,11 +245,20 @@ func _chat() -> Variant:
 		_trim_history()
 		body["messages"] = _messages_for_request()
 		payload = JSON.stringify(body)
-	var err := http.request(url, headers, HTTPClient.METHOD_POST, payload)
-	if err != OK:
-		entry.emit("error", "Could not start the request: " + error_string(err))
-		return null
-	var res: Array = await http.request_completed
+	var res: Array = []
+	for attempt in 3:
+		# Other tools share this node and change the timeout.
+		http.timeout = 240.0
+		var err := http.request(url, headers, HTTPClient.METHOD_POST, payload)
+		if err != OK:
+			entry.emit("error", "Could not start the request: " + error_string(err))
+			return null
+		res = await http.request_completed
+		var status: int = res[1]
+		if attempt == 2 or stop_requested or not (status == 429 or status >= 500):
+			break
+		entry.emit("system", "API busy (HTTP %d), retrying..." % status)
+		await http.get_tree().create_timer(3.0 * (attempt + 1)).timeout
 	var result_code: int = res[0]
 	var code: int = res[1]
 	var raw: PackedByteArray = res[3]
@@ -214,12 +277,24 @@ func _chat() -> Variant:
 
 
 func _trim_history() -> void:
-	# Drop the oldest user/assistant turns, keeping the newest few.
-	while history.size() > 4:
-		history.pop_front()
-		while history.size() > 0 and history[0].get("role", "") == "tool":
-			history.pop_front()
-		entry.emit("system", "Trimmed old history to stay under the request size limit.")
+	# 1. Shorten old tool output. 2. If still too big, drop whole old requests.
+	# The latest request from the user is always kept.
+	for i in maxi(0, history.size() - 6):
+		var m: Dictionary = history[i]
+		if m.get("role", "") == "tool":
+			m["content"] = _clip(str(m.get("content", "")), 500)
+		elif m.get("content") is Array:
+			m["content"] = "(old screenshot removed)"
+	while JSON.stringify(history).length() > MAX_HISTORY_CHARS:
+		var next := -1
+		for i in range(1, history.size()):
+			if history[i].get("role", "") == "user" and history[i].get("content") is String and not history[i]["content"].begins_with(AUTO_TAG):
+				next = i
+				break
+		if next < 0:
+			break
+		history = history.slice(next)
+	entry.emit("system", "Trimmed old history to stay under the request size limit.")
 
 
 func _clip(s: String, n: int) -> String:

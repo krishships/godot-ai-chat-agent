@@ -70,7 +70,7 @@ func _send_press(pr: Dictionary, pressed: bool) -> void:
 	if InputMap.has_action(name):
 		for ev in InputMap.action_get_events(name):
 			if ev is InputEventKey:
-				keycode = ev.keycode
+				keycode = ev.keycode if ev.keycode != 0 else ev.physical_keycode
 				break
 			if ev is InputEventAction:
 				# action mapped to another action: emit it directly

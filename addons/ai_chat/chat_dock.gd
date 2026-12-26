@@ -5,6 +5,7 @@ extends VBoxContainer
 const AgentScript = preload("res://addons/ai_chat/agent.gd")
 const ToolsScript = preload("res://addons/ai_chat/tools.gd")
 const ErrorLogScript = preload("res://addons/ai_chat/error_log.gd")
+const VoiceScript = preload("res://addons/ai_chat/voice.gd")
 const Hf3dScript = preload("res://addons/ai_chat/hf3d.gd")
 
 const KEY_PAGE_URL := "https://indus.sarvam.ai/key-management"
@@ -31,8 +32,15 @@ var _hf_space_edit: LineEdit = null
 var _blender_edit: LineEdit = null
 
 var error_log = null
+var voice = null
+var _mic_btn: Button = null
+var _settings_box: Control = null
+var _save_row: HBoxContainer = null
 var hf3d = null
 
+var _fix_btn: Button = null
+var _full_log: PackedStringArray = []
+var _step := 0
 var _backups: Dictionary = {}
 var _backup_order: Array = []
 
@@ -43,6 +51,12 @@ func _ready() -> void:
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
 	_apply_mobile_sizes()
+
+	voice = VoiceScript.new()
+	add_child(voice)
+	voice.transcribed.connect(_on_transcribed)
+	voice.failed.connect(func(m): _on_entry("error", m))
+	voice.state_changed.connect(_on_voice_state)
 
 	_http = HTTPRequest.new()
 	_http.timeout = 240.0
@@ -75,7 +89,7 @@ func _ready() -> void:
 			_key_edit.text = env_key
 			_on_entry("system", "Using the SARVAM_API_KEY environment variable for the API key.")
 	if agent.api_key.strip_edges() == "":
-		_settings_panel.visible = true
+		_show_settings(true)
 		_on_entry("system", "Paste your Sarvam API key in Settings (Open Sarvam API keys page) and press Save settings.")
 	_on_busy(false)
 
@@ -162,6 +176,7 @@ func _build_ui() -> void:
 	_settings_panel.add_child(_shot_check)
 
 	var save_row := HBoxContainer.new()
+	_save_row = save_row
 	_settings_panel.add_child(save_row)
 	var save_btn := Button.new()
 	save_btn.text = "Save settings"
@@ -186,7 +201,7 @@ func _build_ui() -> void:
 	_input = TextEdit.new()
 	_input.custom_minimum_size = Vector2(0, 80)
 	_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
-	_input.placeholder_text = "Describe what the agent should do..."
+	_input.placeholder_text = "Type what to build or fix, or tap Speak"
 	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_input.gui_input.connect(_on_input_gui_input)
 	add_child(_input)
@@ -194,16 +209,34 @@ func _build_ui() -> void:
 	var buttons := HBoxContainer.new()
 	add_child(buttons)
 
+	_mic_btn = Button.new()
+	_mic_btn.text = "Speak"
+	_mic_btn.tooltip_text = "Tap, speak, tap again. Your words are typed into the box."
+	_mic_btn.pressed.connect(_on_mic)
+	buttons.add_child(_mic_btn)
+
 	_send_btn = Button.new()
 	_send_btn.text = "Send"
 	_send_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_send_btn.pressed.connect(_on_send)
+	for state in ["normal", "hover", "pressed"]:
+		var box := StyleBoxFlat.new()
+		box.bg_color = Color(0.2, 0.42, 0.85) if state != "pressed" else Color(0.15, 0.32, 0.68)
+		box.set_corner_radius_all(6)
+		box.set_content_margin_all(8)
+		_send_btn.add_theme_stylebox_override(state, box)
 	buttons.add_child(_send_btn)
 
 	_stop_btn = Button.new()
 	_stop_btn.text = "Stop"
 	_stop_btn.pressed.connect(_on_stop)
 	buttons.add_child(_stop_btn)
+
+	_fix_btn = Button.new()
+	_fix_btn.text = "Fix errors"
+	_fix_btn.tooltip_text = "Find every error and warning, fix them, then run the game."
+	_fix_btn.pressed.connect(_on_fix)
+	buttons.add_child(_fix_btn)
 
 	_undo_btn = Button.new()
 	_undo_btn.text = "Undo files"
@@ -220,10 +253,9 @@ func _build_ui() -> void:
 ## On a phone the editor font is tiny and buttons are hard to hit, so the dock
 ## gets bigger text and taller touch targets there.
 func _apply_mobile_sizes() -> void:
-	# AI_CHAT_PHONE=1 forces the phone layout on a desktop, for testing.
-	if not (OS.has_feature("mobile") or OS.get_environment("AI_CHAT_PHONE") == "1"):
+	if not _is_phone():
 		return
-	custom_minimum_size = Vector2(340, 520)
+	custom_minimum_size = Vector2.ZERO
 	for node in find_children("*", "Button", true, false):
 		var b := node as Button
 		b.add_theme_font_size_override("font_size", 18)
@@ -240,9 +272,63 @@ func _apply_mobile_sizes() -> void:
 		_log.add_theme_font_size_override("italics_font_size", 20)
 	if _input != null:
 		_input.add_theme_font_size_override("font_size", 20)
-		_input.custom_minimum_size = Vector2(0, 120)
+		_input.custom_minimum_size = Vector2(0, 100)
 	if _status != null:
 		_status.add_theme_font_size_override("font_size", 16)
+	# Typing box and buttons go on top, where the on-screen keyboard and a
+	# short screen cannot hide them.
+	var row := _send_btn.get_parent()
+	move_child(_input, 1)
+	move_child(row, 2)
+	move_child(_status, 3)
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.visible = false
+	add_child(scroll)
+	move_child(scroll, 4)
+	_settings_panel.reparent(scroll)
+	_settings_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_settings_box = scroll
+	_log.custom_minimum_size = Vector2.ZERO
+	_blender_edit.get_parent().visible = false   # no Blender on phones
+	for row_node in _settings_panel.get_children():
+		if row_node is HBoxContainer and row_node.get_child(0) is Label:
+			(row_node.get_child(0) as Label).custom_minimum_size.x = 140
+	# Save sits right under the API key, so it is visible without scrolling.
+	_settings_panel.move_child(_save_row, _key_edit.get_parent().get_index() + 1)
+
+
+func _is_phone() -> bool:
+	return OS.has_feature("mobile") or OS.get_environment("AI_CHAT_PHONE") == "1"
+
+
+func _show_settings(show: bool) -> void:
+	_settings_panel.visible = show
+	if _settings_box != null:
+		_settings_box.visible = show
+		_log.visible = not show
+
+
+func _on_mic() -> void:
+	if voice.recording:
+		voice.stop()
+	else:
+		voice.start(agent.api_key)
+
+
+func _on_voice_state(state: String) -> void:
+	_mic_btn.text = "Stop mic" if state == "recording" else "Speak"
+	_mic_btn.disabled = state == "working"
+	if state == "recording":
+		_status.text = "Listening... tap Stop mic when done"
+	elif state == "working":
+		_status.text = "Writing down what you said..."
+	else:
+		_status.text = "Working..." if agent.busy else "Idle"
+
+
+func _on_transcribed(text: String) -> void:
+	_input.text = (_input.text.strip_edges() + " " + text).strip_edges()
 
 
 func _add_setting_row(label_text: String, placeholder: String) -> LineEdit:
@@ -276,7 +362,7 @@ func _load_settings_to_ui() -> void:
 
 
 func _on_toggle_settings() -> void:
-	_settings_panel.visible = not _settings_panel.visible
+	_show_settings(not _settings_panel.visible)
 
 
 func _on_save_settings() -> void:
@@ -293,11 +379,9 @@ func _on_save_settings() -> void:
 	if hf3d != null:
 		hf3d.token = agent.hf_token
 		hf3d.space = agent.hf_space
-	if tools != null:
-		tools.blender_path = agent.blender_path
 	agent.save_settings()
 	_on_entry("system", "Settings saved. Model: " + agent.model + " at " + agent.api_base_url)
-	_settings_panel.visible = false
+	_show_settings(false)
 
 
 # ---------------------------------------------------------------------------
@@ -317,8 +401,18 @@ func _on_send() -> void:
 	if text == "":
 		return
 	_input.text = ""
+	_send(text)
+
+
+func _on_fix() -> void:
+	if agent != null and not agent.busy:
+		_send("Check get_editor_errors and get_warnings, fix every error and warning, then run_scene to confirm.")
+
+
+func _send(text: String) -> void:
 	_backups.clear()
 	_backup_order.clear()
+	_step = 0
 	agent.send_user_message(text)
 
 
@@ -329,7 +423,7 @@ func _on_stop() -> void:
 
 
 func _on_copy_log() -> void:
-	var text: String = _log.get_parsed_text()
+	var text := "\n".join(_full_log)
 	DisplayServer.clipboard_set(text)
 	_on_entry("system", "Copied the chat log to the clipboard (%d characters)." % text.length())
 
@@ -339,17 +433,23 @@ func _on_clear() -> void:
 		return
 	if agent != null:
 		agent.clear_history()
+	tools.broken.clear()
+	_full_log.clear()
 	_log.clear()
 
 
 func _on_busy(is_busy: bool) -> void:
-	_send_btn.disabled = is_busy
-	_stop_btn.disabled = not is_busy
+	_send_btn.visible = not is_busy
+	_stop_btn.visible = is_busy
+	_fix_btn.disabled = is_busy
+	_undo_btn.disabled = is_busy or _backups.is_empty()
 	_input.editable = not is_busy
 	_status.text = "Working..." if is_busy else "Idle"
 
 
+## The chat shows one short line per tool step. "Copy log" still has it all.
 func _on_entry(role: String, text: String) -> void:
+	_full_log.append(role + ": " + text)
 	var esc := _escape_bb(text)
 	match role:
 		"user":
@@ -357,7 +457,19 @@ func _on_entry(role: String, text: String) -> void:
 		"assistant":
 			_log.append_text("\n[color=#8fd18f][b]AI[/b][/color]\n" + esc + "\n")
 		"tool":
-			_log.append_text("[color=#8a8a8a]  " + esc + "[/color]\n")
+			if text.begins_with("> "):
+				_step += 1
+				var tool_name := text.substr(2).get_slice("(", 0)
+				_status.text = "Step %d: %s..." % [_step, tool_name]
+				_log.append_text("[color=#8a8a8a]%d. %s[/color]" % [_step, tool_name])
+			else:
+				var error := text.find("Error")
+				if error >= 0:
+					_log.append_text(" [color=#ff6b6b]failed: " + _escape_bb(text.substr(error).trim_prefix("Error: ").replace("\n", " ").left(140)) + "[/color]\n")
+				elif text.contains("WARNINGS"):
+					_log.append_text(" [color=#d9b44a]done, with warnings[/color]\n")
+				else:
+					_log.append_text(" [color=#8fd18f]done[/color]\n")
 		"error":
 			_log.append_text("\n[color=#ff6b6b][b]Error:[/b] " + esc + "[/color]\n")
 		_:
@@ -422,6 +534,10 @@ func _on_undo() -> void:
 		var fs := EditorInterface.get_resource_filesystem()
 		if fs != null:
 			fs.update_file(path)
+		if prev != null:
+			tools._sync_editor(path, str(prev))
+	tools.broken.clear()
+	_undo_btn.disabled = true
 	_backups.clear()
 	_backup_order.clear()
 	_on_entry("system", "Restored %d file(s) to their state before the last request." % count)

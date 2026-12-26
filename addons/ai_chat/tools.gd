@@ -17,11 +17,38 @@ var http: HTTPRequest = null   # shared HTTP client, set by the dock
 var openverse_base := "https://api.openverse.org"
 var blender_path := ""
 
+var broken: Dictionary = {}   # path -> what is wrong with it
+var _blocked := 0
+var _scene_touched := false
 
-## True on a phone — or when AI_CHAT_PHONE=1 is set in the environment, so the
-## phone code paths can be tested on a desktop.
-static func is_phone() -> bool:
-	return OS.has_feature("mobile") or OS.get_environment("AI_CHAT_PHONE") == "1"
+const SCENE_TOOLS := ["create_node", "set_node_property", "delete_node", "attach_script", "open_scene", "add_touch_controls"]
+
+
+func new_turn() -> void:
+	_blocked = 0
+	_scene_touched = false
+
+
+## What is still wrong, or "" when the work can be called finished.
+func open_problems() -> String:
+	var out: Array = []
+	for path in broken.keys():
+		if not FileAccess.file_exists(path) or (path.ends_with(".gd") and _check_script(FileAccess.get_file_as_string(path))[1] == ""):
+			broken.erase(path)
+		else:
+			out.append(path + ": " + str(broken[path]))
+	if _scene_touched:
+		out.append_array(_scene_warnings())
+	return "\n".join(out)
+
+
+func _scene_warnings() -> Array:
+	var lines: Array = []
+	var root := EditorInterface.get_edited_scene_root()
+	if root != null:
+		_collect_warnings(root, lines)
+	# A Sprite2D textured by its script is fine, so that one does not block.
+	return lines.filter(func(l): return not str(l).contains("Sprite2D has no texture"))
 
 
 # ---------------------------------------------------------------------------
@@ -41,14 +68,14 @@ func system_prompt() -> String:
 		+ "- Never call the same tool twice with the same arguments and expect a different answer. If a call failed, read its error text, change something (the path, the name, the approach), or call godot_api to check the exact name — do not repeat it.\n"
 		+ "- Never guess a Godot API. If you are not sure a method, property or signal exists (or what it is called in this Godot version), call godot_api first: godot_api(class=\"SpriteFrames\") or godot_api(search=\"texture_filter\").\n"
 		+ "- For simple art do not build textures with Image.set_pixel / ImageTexture. Draw the thing instead: a script with _draw() and draw_rect / draw_circle / draw_polygon on a Node2D or Sprite2D, or a ColorRect / Polygon2D node. Only reach for search_images + download_image when you really need a photo.\n"
-		+ "- All paths are res:// paths, e.g. res://scripts/player.gd.\n"
+		+ "- All paths are res:// paths, e.g. res://player.gd.\n"
 		+ "- Put new scripts and scenes in the project root (res://player.gd, res://main.tscn), not inside a new folder: the editor does not always notice a folder created from outside, and scenes then fail with 'referenced non-existent resource'.\n"
 		+ "- Write GDScript for Godot 4.2 or later (no Godot 3 syntax).\n"
 		+ "- To change an existing script, read it, then call write_file with the full new file content.\n"
 		+ "- For scenes use get_scene_tree, create_node, set_node_property, delete_node, attach_script, save_scene.\n"
 		+ "- You can change anything in the project. set_project_setting(name, value) reads or writes project.godot (main scene, window size, gravity, autoloads, renderer). run_editor_script(code) runs GDScript inside the editor with EditorInterface / ProjectSettings / EditorFileSystem / EditorExport — use it for anything no other tool covers (resource properties, reimport, export presets). Only two things are off limits: res://addons/ai_chat/ and the .godot/ cache.\n"
-		+ "- Phone touch controls: put them in a CanvasLayer. Use Button nodes (text: left, right, jump) with focus_mode = FOCUS_NONE and connect button_down / button_up to set flags on the player (player.touch_left = true / false); read those flags next to Input.is_action_pressed in _physics_process. Make them at least 80x80 px, anchored to the bottom corners (left/right at the bottom-left, jump at the bottom-right). Buttons in a CanvasLayer get every finger at once, so hold-left + jump works. Other ways: TouchScreenButton, or _unhandled_input with InputEventScreenTouch (event.position.x < 300 = left, > 660 = right, y > 420 = jump). Keep keyboard input working too.\n"
-		+ "- Textures: a resource property also takes a path — set_node_property(\"Player/Sprite2D\", \"texture\", \"res://art/player.png\"). To make art from code: draw with _draw() + draw_rect / draw_circle, or build a NoiseTexture2D with a FastNoiseLite, a GradientTexture2D, or an Image + ImageTexture (Image.create(w, h, false, Image.FORMAT_RGBA8), set_pixel, ImageTexture.create_from_image). For a real picture: search_images then download_image into res://art/.\n"
+		+ "- Phone touch controls: call add_touch_controls. Never build your own buttons. In the player read Input.get_axis(\"ui_left\", \"ui_right\") and Input.is_action_just_pressed(\"ui_accept\").\n"
+		+ "- Textures: a resource property also takes a path — set_node_property(\"Player/Sprite2D\", \"texture\", \"res://art/player.png\"). To make art from code: draw with _draw() + draw_rect / draw_circle, or use the built-in texture pack. For a real picture: search_images then download_image into res://art/.\n"
 		+ "- preload() needs the file to exist when the script compiles — use load() for a scene or resource you may create later. In run_editor_script, indent the body of if/for one level; spaces or tabs both work, they are converted.\n"
 		+ "- A built-in texture pack ships with the addon: builtin_texture() lists it (grass, dirt, stone, water, brick, wood, knight, slime, coin, heart, spike, tree, cloud — 32x32 pixel art); builtin_texture(\"grass\", \"res://art/grass.png\") copies one into the project and returns its path. Use it for tiles, sprites, scattering, breaking (TileMap, Sprite2D, Polygon2D) instead of drawing everything from scratch.\n"
 		+ "- Art helpers: image_info(path) gives an image's size/format; slice_sheet(path, cell_w, cell_h) cuts a sprite sheet into frame_0.png, frame_1.png ...; extract_zip(path, dest) unpacks a .zip asset pack into the project.\n"
@@ -68,6 +95,14 @@ func system_prompt() -> String:
 
 func tool_schemas() -> Array:
 	return [
+		{
+			"type": "function",
+			"function": {
+				"name": "add_touch_controls",
+				"description": "Add ready-made multi-touch phone controls (left, right, jump) to the open scene. They press ui_left, ui_right and ui_accept. Always use this instead of building touch buttons yourself.",
+				"parameters": {"type": "object", "properties": {}},
+			},
+		},
 		{
 			"type": "function",
 			"function": {
@@ -443,8 +478,21 @@ func tool_schemas() -> Array:
 # ---------------------------------------------------------------------------
 
 func call_tool(tname: String, args: Dictionary) -> String:
+	var result := await _dispatch(tname, args)
+	# The model does not go looking for warnings, so put them in front of it.
+	if tname in SCENE_TOOLS and not result.begins_with("Error"):
+		_scene_touched = true
+		var warnings := _scene_warnings()
+		if warnings.size() > 0:
+			result += "\nWARNINGS in the open scene (fix before finishing):\n" + "\n".join(warnings)
+	return result
+
+
+func _dispatch(tname: String, args: Dictionary) -> String:
 	last_images = []
 	match tname:
+		"add_touch_controls":
+			return _add_touch_controls()
 		"get_project_info":
 			return _get_project_info()
 		"list_files":
@@ -502,7 +550,7 @@ func call_tool(tname: String, args: Dictionary) -> String:
 		_:
 			var names: Array = []
 			for sch in tool_schemas():
-				names.append(str(sch.get("name", "")))
+				names.append(str(sch["function"]["name"]))
 			return "Error: unknown tool '" + tname + "'. There is no tool with that name. Use one of: " + ", ".join(names) + ". To change an existing file: read_file it, then write_file with the full new content."
 
 
@@ -599,8 +647,20 @@ func _write_file(args: Dictionary) -> String:
 	if err != "":
 		return err
 	var dir := path.get_base_dir()
-	if not DirAccess.dir_exists_absolute(dir):
+	var new_dir := not DirAccess.dir_exists_absolute(dir)
+	if new_dir:
 		DirAccess.make_dir_recursive_absolute(dir)
+	# No building on top of a broken file. Give way after two refusals, in case
+	# the fix really is in another file.
+	if not broken.is_empty() and not broken.has(path) and _blocked < 2:
+		_blocked += 1
+		var first: String = broken.keys()[0]
+		return "Error: not written. Fix " + first + " first: " + str(broken[first])
+	var problem := ""
+	if path.ends_with(".gd"):
+		var checked := _check_script(content)
+		content = checked[0]
+		problem = checked[1]
 	var prev = null
 	if FileAccess.file_exists(path):
 		prev = FileAccess.get_file_as_string(path)
@@ -613,7 +673,10 @@ func _write_file(args: Dictionary) -> String:
 	f.close()
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null:
-		fs.update_file(path)
+		if new_dir:
+			fs.scan()
+		else:
+			fs.update_file(path)
 	# If this file is a scene that is open in the editor, reload it from disk
 	# now. Otherwise the editor notices the change later and pops the
 	# "Files have been modified outside Godot" dialog.
@@ -622,7 +685,143 @@ func _write_file(args: Dictionary) -> String:
 			if open_scene == path:
 				EditorInterface.reload_scene_from_path(path)
 				break
-	return "Wrote %s (%d chars)." % [path, content.length()]
+	if path.ends_with(".tscn") and ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) == null:
+		problem = "the scene does not load. Check every ext_resource and sub_resource id."
+	var done := "Wrote %s (%d chars)." % [path, content.length()]
+	if problem == "" and path.ends_with(".tscn"):
+		var packed := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+		if packed != null:
+			var inst := packed.instantiate()
+			var lines: Array = []
+			_collect_warnings(inst, lines)
+			inst.free()
+			if lines.size() > 0:
+				done += "\nWARNINGS in this scene (fix before finishing):\n" + "\n".join(lines)
+	_forget_errors(path)
+	_sync_editor(path, content)
+	if problem == "":
+		broken.erase(path)
+	else:
+		broken[path] = problem
+		done += "\nError: " + problem + "\nFix this before doing anything else."
+	return done
+
+
+func _add_touch_controls() -> String:
+	var root := EditorInterface.get_edited_scene_root()
+	if root == null:
+		return "Error: no scene is open in the editor. Open the game scene first."
+	var path := "res://touch_controls.gd"
+	if not FileAccess.file_exists(path):
+		var source := FileAccess.get_file_as_string("res://addons/ai_chat/touch_controls.gd")
+		var f := FileAccess.open(path, FileAccess.WRITE)
+		if f == null or source == "":
+			return "Error: could not create " + path
+		if dock != null:
+			dock.record_backup(path, null)
+		f.store_string(source)
+		f.close()
+		EditorInterface.get_resource_filesystem().update_file(path)
+	if root.get_node_or_null("TouchControls") == null:
+		var layer := CanvasLayer.new()
+		layer.name = "TouchControls"
+		layer.set_script(load(path))
+		var ur := plugin.get_undo_redo()
+		ur.create_action("AI: add touch controls")
+		ur.add_do_method(root, "add_child", layer, true)
+		ur.add_do_method(layer, "set_owner", root)
+		ur.add_do_reference(layer)
+		ur.add_undo_method(root, "remove_child", layer)
+		ur.commit_action()
+		EditorInterface.mark_scene_as_unsaved()
+	return "Added TouchControls. Its buttons press ui_left, ui_right and ui_accept, so the player only needs Input.get_axis(\"ui_left\", \"ui_right\") and Input.is_action_just_pressed(\"ui_accept\") for jump. Do not make other buttons. Call save_scene."
+
+
+func _forget_errors(path: String) -> void:
+	if error_log == null:
+		return
+	var arr: Array = error_log.entries
+	for i in range(arr.size() - 1, -1, -1):
+		if str(arr[i]).contains(path + ":"):
+			arr.remove_at(i)
+
+
+## The script editor keeps its own copy of an open script and saves it over the
+## file when the game is run. Give it the new text.
+func _sync_editor(path: String, content: String) -> void:
+	if not path.ends_with(".gd"):
+		return
+	if ResourceLoader.has_cached(path):
+		var cached := load(path) as GDScript
+		if cached != null:
+			cached.source_code = content
+			cached.reload(true)
+	var editor := EditorInterface.get_script_editor()
+	var scripts := editor.get_open_scripts()
+	var editors := editor.get_open_script_editors()
+	for i in mini(scripts.size(), editors.size()):
+		if scripts[i].resource_path == path:
+			var code := editors[i].get_base_editor() as TextEdit
+			if code != null:
+				code.text = content
+				code.tag_saved_version()
+
+
+## Returns [content to save, problem text]. If the script does not compile
+## only because of space indentation, the tab version is saved instead.
+func _check_script(content: String) -> Array:
+	# A second copy of a class_name script always fails, so skip the check.
+	for line in content.split("\n"):
+		if line.begins_with("class_name"):
+			return [content, ""]
+	var errors := _compile_errors(content)
+	if errors == "":
+		return [content, ""]
+	var tabbed := _tabify(content)
+	if tabbed != content and _compile_errors(tabbed) == "":
+		return [tabbed, ""]
+	return [content, "the script does not compile:\n" + errors]
+
+
+func _compile_errors(source: String) -> String:
+	var before := 0
+	if error_log != null:
+		before = error_log.entries.size()
+	var gd := GDScript.new()
+	gd.source_code = source
+	if gd.reload() == OK:
+		return ""
+	var errs: Array = []
+	if error_log != null:
+		errs = error_log.entries.slice(before)
+		# Keep these out of get_editor_errors: the result already reports them.
+		error_log.entries.resize(before)
+	if errs.is_empty():
+		return "(no message: check indentation, colons and names)"
+	return "\n".join(errs.slice(0, 8))
+
+
+func _tabify(content: String) -> String:
+	var unit := 4
+	for line in content.split("\n"):
+		if line.begins_with("  ") and not line.begins_with("   ") and line.strip_edges() != "":
+			unit = 2
+			break
+	var out: PackedStringArray = []
+	for line in content.split("\n"):
+		var tabs := 0
+		var spaces := 0
+		var i := 0
+		while i < line.length() and (line[i] == " " or line[i] == "\t"):
+			if line[i] == "\t":
+				tabs += 1
+			else:
+				spaces += 1
+			i += 1
+		if spaces > 0:
+			tabs += maxi(1, roundi(float(spaces) / unit))
+		out.append("\t".repeat(tabs) + line.substr(i))
+	return "\n".join(out)
 
 
 func _search_files(args: Dictionary) -> String:
@@ -680,12 +879,31 @@ func _get_warnings() -> String:
 	return "Configuration warnings (%d):\n" % lines.size() + "\n".join(lines)
 
 
-func _collect_warnings(node: Node, lines: Array) -> void:
-	if node.has_method("get_configuration_warnings"):
-		for w in node.get_configuration_warnings():
-			lines.append(str(node.get_path()) + ": " + str(w))
+func _collect_warnings(node: Node, lines: Array, root: Node = null) -> void:
+	if root == null:
+		root = node
+	var where := "." if node == root else str(root.get_path_to(node))
+	# Godot does not let scripts read a node's built-in warnings, so check the
+	# common ones here.
+	if (node is CollisionShape2D or node is CollisionShape3D) and node.shape == null:
+		lines.append(where + ": has no shape, so there is no collision.")
+	if (node is CollisionShape2D or node is CollisionPolygon2D) and not node.get_parent() is CollisionObject2D:
+		lines.append(where + ": must be a child of a body or an Area2D.")
+	if node is CollisionObject2D:
+		var has_shape := false
+		for c in node.get_children():
+			if c is CollisionShape2D or c is CollisionPolygon2D:
+				has_shape = true
+		if not has_shape:
+			lines.append(where + ": has no CollisionShape2D child.")
+	if node is Sprite2D and node.texture == null:
+		lines.append(where + ": Sprite2D has no texture (fine only if a script sets it).")
+	var scr := node.get_script() as Script
+	if scr != null and scr.is_tool() and node.has_method("_get_configuration_warnings"):
+		for w in node.call("_get_configuration_warnings"):
+			lines.append(where + ": " + str(w))
 	for c in node.get_children():
-		_collect_warnings(c, lines)
+		_collect_warnings(c, lines, root)
 
 
 func _get_scene_tree(args: Dictionary) -> String:
@@ -1014,8 +1232,8 @@ func _run_scene(args: Dictionary) -> String:
 	var presses: Array = []
 	if args.get("press", null) is Array:
 		presses = args["press"]
-	if is_phone():
-		# A phone cannot start a second Godot process: use the editor's own Play instead.
+	if OS.get_name() == "Android":
+		# Android cannot start a second Godot process: use the editor's own Play instead.
 		return await _run_scene_on_device(scene_path, frames, want_shot)
 	var out_dir := OS.get_user_data_dir().path_join("ai_chat_playtest")
 	DirAccess.make_dir_recursive_absolute(out_dir)
@@ -1097,7 +1315,7 @@ func _run_scene(args: Dictionary) -> String:
 
 
 func _run_blender(args: Dictionary) -> String:
-	if is_phone():
+	if OS.get_name() == "Android":
 		return "Blender is not available on Android — there is no Blender build for phones. Run the addon on Windows, macOS or Linux to use Blender."
 	var script := str(args.get("script", ""))
 	var sp := str(args.get("script_path", "")).strip_edges()
