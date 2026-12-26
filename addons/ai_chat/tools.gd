@@ -40,6 +40,7 @@ func system_prompt() -> String:
 		+ "- Need art? search_images finds openly licensed pictures; download_image saves one into the project; generate_3d_model turns an image into a .glb.\n"
 		+ "- To turn an image in the project into a 3D model (e.g. a car photo at res://art/car.png), call generate_3d_model with that res:// path. It uses a free Hugging Face Space and saves a .glb under res://models/. Then place it in a scene (MeshInstance3D with that mesh).\n"
 		+ "- Only say the game ran if the run_scene result says it ran. If run_scene reports that the game could not be started, tell the user to press the editor's Play button instead of claiming success.\n"
+		+ "- A run that says 'No errors were logged' is not proof the project is clean: on a Play-window run the game's errors only appear in the editor Debugger. Never say 'no errors' or 'fixed' unless the run returned no errors AND the user has not reported one. If the user pastes an error, treat it as real and fix it.\n"
 		+ "- Do not modify anything under res://addons/ai_chat/.\n"
 		+ "- When you are done, give a short summary of what changed and how it was checked."
 	)
@@ -360,7 +361,10 @@ func call_tool(tname: String, args: Dictionary) -> String:
 		"run_scene":
 			return await _run_scene(args)
 		_:
-			return "Error: unknown tool '" + tname + "'."
+			var names: Array = []
+			for sch in tool_schemas():
+				names.append(str(sch.get("name", "")))
+			return "Error: unknown tool '" + tname + "'. There is no tool with that name. Use one of: " + ", ".join(names) + ". To change an existing file: read_file it, then write_file with the full new content."
 
 
 # ---------------------------------------------------------------------------
@@ -1049,7 +1053,7 @@ func _compile_check() -> Dictionary:
 		var before := 0
 		if error_log != null:
 			before = error_log.entries.size()
-		var scr = load(f)
+		var scr = ResourceLoader.load(f, "", ResourceLoader.CACHE_MODE_IGNORE)
 		var ok := scr != null
 		if ok and scr is GDScript:
 			ok = scr.reload() == OK
@@ -1129,7 +1133,7 @@ func _run_scene_on_device(scene_path: String, frames: int, want_shot: bool) -> S
 		for e in new_errors:
 			out.append("  " + e)
 	else:
-		out.append("No errors were logged while it ran.")
+		out.append("No errors were logged while it ran. Note: a Play-window run does not capture the game's own console — its errors show only in the editor's Debugger panel. If the user pastes an error from there, that error is real: fix it.")
 	out.append("")
 	out.append("Press the editor's Stop button, or call stop_scene, to stop the game.")
 	return "\n".join(out)
