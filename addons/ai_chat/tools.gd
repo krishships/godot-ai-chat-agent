@@ -506,6 +506,14 @@ func _write_file(args: Dictionary) -> String:
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null:
 		fs.update_file(path)
+	# If this file is a scene that is open in the editor, reload it from disk
+	# now. Otherwise the editor notices the change later and pops the
+	# "Files have been modified outside Godot" dialog.
+	if path.ends_with(".tscn") or path.ends_with(".tres"):
+		for open_scene in EditorInterface.get_open_scenes():
+			if open_scene == path:
+				EditorInterface.reload_scene_from_path(path)
+				break
 	return "Wrote %s (%d chars)." % [path, content.length()]
 
 
