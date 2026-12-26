@@ -30,6 +30,9 @@ func system_prompt() -> String:
 		+ "You can inspect and change the project through the tools below.\n"
 		+ "Rules:\n"
 		+ "- Inspect before you change: call get_scene_tree or read_file first.\n"
+		+ "- Work in this order, every time: (1) the scene — root node, the nodes, sprites/textures, collision shapes with a shape, then get_warnings to confirm no yellow warnings; (2) only then the script and attach_script; (3) run_scene and read the errors.\n"
+		+ "- Error first: the moment any tool returns an Error / a parse error / a warning, fix that before doing anything else. Do not move on and build more on top of a broken thing.\n"
+		+ "- Never call the same tool twice with the same arguments and expect a different answer. If a call failed, read its error text, change something (the path, the name, the approach), or call godot_api to check the exact name — do not repeat it.\n"
 		+ "- Never guess a Godot API. If you are not sure a method, property or signal exists (or what it is called in this Godot version), call godot_api first: godot_api(class=\"SpriteFrames\") or godot_api(search=\"texture_filter\").\n"
 		+ "- For simple art do not build textures with Image.set_pixel / ImageTexture. Draw the thing instead: a script with _draw() and draw_rect / draw_circle / draw_polygon on a Node2D or Sprite2D, or a ColorRect / Polygon2D node. Only reach for search_images + download_image when you really need a photo.\n"
 		+ "- All paths are res:// paths, e.g. res://scripts/player.gd.\n"
@@ -451,7 +454,7 @@ func call_tool(tname: String, args: Dictionary) -> String:
 		"get_scene_tree":
 			return _get_scene_tree(args)
 		"open_scene":
-			return _open_scene(args)
+			return await _open_scene(args)
 		"create_node":
 			return _create_node(args)
 		"set_node_property":
@@ -723,7 +726,21 @@ func _open_scene(args: Dictionary) -> String:
 	if not FileAccess.file_exists(path):
 		return "Error: scene file not found: " + path
 	EditorInterface.open_scene_from_path(path)
-	return "Opened " + path
+	# The editor loads a scene on the next frames. Wait for it, so the next
+	# tool call (get_scene_tree, create_node) really sees the scene.
+	var t0 := Time.get_ticks_msec()
+	var tree := Engine.get_main_loop() as SceneTree
+	while Time.get_ticks_msec() - t0 < 3000:
+		var root := EditorInterface.get_edited_scene_root()
+		if root != null and root.scene_file_path == path:
+			return "Opened " + path
+		if tree == null:
+			break
+		await tree.process_frame
+	var r2 := EditorInterface.get_edited_scene_root()
+	if r2 != null and r2.scene_file_path == path:
+		return "Opened " + path
+	return "Error: could not open " + path + " — the editor did not load it. The .tscn is probably invalid: read_file it, fix the syntax (a bad ext_resource or sub_resource), and call open_scene again."
 
 
 func _resolve_node(root: Node, node_path: String) -> Node:

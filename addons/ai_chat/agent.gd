@@ -24,6 +24,9 @@ var tools = null
 var history: Array = []
 var busy := false
 var stop_requested := false
+var _last_sig := ""
+var _last_result := ""
+var _repeat_count := 0
 
 
 func _init() -> void:
@@ -119,6 +122,15 @@ func _run() -> void:
 					parsed = p
 			entry.emit("tool", "> " + fname + "(" + _clip(raw_args, 400) + ")")
 			var result := str(await tools.call_tool(fname, parsed))
+			var sig := fname + "|" + raw_args
+			if sig == _last_sig and result == _last_result:
+				_repeat_count += 1
+			else:
+				_repeat_count = 0
+			_last_sig = sig
+			_last_result = result
+			if _repeat_count >= 1:
+				result += "\n[You have now called " + fname + " with the same arguments " + str(_repeat_count + 1) + " times and got the same answer. Stop repeating it. Read the error text, change something, or call godot_api to check the exact name.]"
 			entry.emit("tool", _clip(result, 1500))
 			history.append({"role": "tool", "tool_call_id": call_id, "content": result})
 			if send_screenshots and tools.last_images.size() > 0:
