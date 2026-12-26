@@ -681,6 +681,7 @@ func _write_file(args: Dictionary) -> String:
 			fs.scan()
 		else:
 			fs.update_file(path)
+	_force_import(path)
 	# If this file is a scene that is open in the editor, reload it from disk
 	# now. Otherwise the editor notices the change later and pops the
 	# "Files have been modified outside Godot" dialog.
@@ -1482,6 +1483,18 @@ func _generate_3d_model(args: Dictionary) -> String:
 	return str(r.get("text", "Error: no result."))
 
 
+## A new image or audio file is not loadable until the editor imports it.
+## reimport_files() does that straight away, even in a folder the editor's
+## filesystem has not scanned yet.
+func _force_import(path: String) -> void:
+	var low := path.to_lower()
+	if not (low.ends_with(".png") or low.ends_with(".jpg") or low.ends_with(".jpeg") or low.ends_with(".webp") or low.ends_with(".svg") or low.ends_with(".wav") or low.ends_with(".ogg") or low.ends_with(".mp3")):
+		return
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null:
+		fs.reimport_files(PackedStringArray([path]))
+
+
 func _builtin_texture(args: Dictionary) -> String:
 	var dir := "res://addons/ai_chat/textures/"
 	var name := str(args.get("name", "")).strip_edges().to_lower()
@@ -1585,7 +1598,8 @@ func _slice_sheet(args: Dictionary) -> String:
 			idx += 1
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null:
-		fs.update_file(written[0])
+		for w in written:
+			_force_import(w)
 	return "Wrote %d frame(s) of %dx%d from %s into %s: %s" % [written.size(), cw, ch, path, out_dir, ", ".join(written).substr(0, 600)]
 
 
