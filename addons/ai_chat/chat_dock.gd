@@ -42,6 +42,7 @@ func _ready() -> void:
 	size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build_ui()
+	_apply_mobile_sizes()
 
 	_http = HTTPRequest.new()
 	_http.timeout = 240.0
@@ -214,6 +215,33 @@ func _build_ui() -> void:
 	_status.text = "Idle"
 	_status.add_theme_color_override("font_color", Color(0.6, 0.6, 0.6))
 	add_child(_status)
+
+
+## On a phone the editor font is tiny and buttons are hard to hit, so the dock
+## gets bigger text and taller touch targets there.
+func _apply_mobile_sizes() -> void:
+	if not OS.has_feature("mobile"):
+		return
+	custom_minimum_size = Vector2(340, 520)
+	for node in find_children("*", "Button", true, false):
+		var b := node as Button
+		b.add_theme_font_size_override("font_size", 18)
+		b.custom_minimum_size = Vector2(b.custom_minimum_size.x, maxf(b.custom_minimum_size.y, 48))
+	for node in find_children("*", "Label", true, false):
+		(node as Label).add_theme_font_size_override("font_size", 17)
+	for node in find_children("*", "LineEdit", true, false):
+		(node as LineEdit).add_theme_font_size_override("font_size", 18)
+	for node in find_children("*", "CheckBox", true, false):
+		(node as CheckBox).add_theme_font_size_override("font_size", 17)
+	if _log != null:
+		_log.add_theme_font_size_override("normal_font_size", 20)
+		_log.add_theme_font_size_override("bold_font_size", 20)
+		_log.add_theme_font_size_override("italics_font_size", 20)
+	if _input != null:
+		_input.add_theme_font_size_override("font_size", 20)
+		_input.custom_minimum_size = Vector2(0, 120)
+	if _status != null:
+		_status.add_theme_font_size_override("font_size", 16)
 
 
 func _add_setting_row(label_text: String, placeholder: String) -> LineEdit:
